@@ -66,9 +66,30 @@ pub enum EngineError {
     Approve(String),
     #[error("internal error in `{0}` (the workbook was kept as it was): {1}")]
     Internal(String, String),
+    /// The session is read-only: the command would change the workbook.
+    #[error("command `{0}`: This workbook is read-only.")]
+    ReadOnly(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+impl EngineError {
+    /// A stable name for the kind of failure, so a caller can branch on it without reading the
+    /// message (the message is translated; this is not).
+    pub fn code(&self) -> &'static str {
+        match self {
+            EngineError::UnknownCommand(_) => "unknown_command",
+            EngineError::Disabled(..) => "disabled",
+            EngineError::BadParams { .. } => "bad_params",
+            EngineError::NoDocument => "no_document",
+            EngineError::Other(_) => "error",
+            EngineError::Confirm(_) => "confirm",
+            EngineError::Approve(_) => "approve",
+            EngineError::Internal(..) => "internal",
+            EngineError::ReadOnly(_) => "read_only",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -575,6 +596,9 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
+    /// The session is read-only: every command that would change the workbook is refused
+    /// ([`Session::set_read_only`]).
+    read_only: bool,
 }
 
 impl Session {
@@ -712,11 +736,32 @@ impl Session {
         command_specs().iter().map(|c| c.info(self)).collect()
     }
 
+    /// Turns the read-only mode on or off. While it is on, every command that would change the
+    /// workbook is refused with [`EngineError::ReadOnly`]; the ones that only look, move the view
+    /// or the selection, and the command that sets the flag (`collab.setReadOnly`) still run.
+    ///
+    /// The flag is a state of the session, not of a workbook: it holds for every workbook the
+    /// session has open.
+    pub fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+    }
+
+    /// Whether the session is read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Runs a command by id. Undoable commands record a history step when the workbook changed,
     /// unless an undo group is open on the document (the group then makes the step).
     /// Panics inside commands are caught and reported; the workbook is restored.
     pub fn execute(&mut self, id: &str, params: Json) -> Result<Json> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // A read-only session refuses every command that would change the workbook, before the
+        // command runs at all: the cell editor writes through the engine, so the check belongs
+        // here and not in one front end.
+        if self.read_only && !cmd::allowed_in_read_only(id, spec) {
+            return Err(EngineError::ReadOnly(id.to_string()));
+        }
         if let Err(why) = (spec.enabled)(self) {
             return Err(EngineError::Disabled(id.to_string(), why));
         }

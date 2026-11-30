@@ -202,6 +202,39 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     test_commands().iter().find(|c| c.id == id).copied()
 }
 
+/// Whether the command may run while the session is read-only.
+///
+/// Everything that would change the workbook is refused. What is left are the commands that only
+/// look (a query), the ones that move the reader's own view or selection, the command that sets
+/// the mode itself (`collab.setReadOnly`), and opening a workbook to look at (the workbook that
+/// opens is read-only too, so a host can send the sheet it shows).
+pub fn allowed_in_read_only(id: &str, spec: &CommandSpec) -> bool {
+    // The mode's own command: it is how the mode is turned on and off.
+    if id == "collab.setReadOnly" {
+        return true;
+    }
+    // A query only reads.
+    if !spec.journal && !spec.undoable {
+        return true;
+    }
+    // The selection, the view and the window are the reader's own.
+    if id.starts_with("selection.") || id.starts_with("view.") || id.starts_with("window.") {
+        return true;
+    }
+    matches!(
+        id,
+        "sheet.activate"
+            | "sheet.next"
+            | "sheet.previous"
+            | "edit.copy"
+            | "edit.find"
+            | "edit.goTo"
+            | "edit.goToSpecial"
+            | "edit.selectAll"
+            | "file.open"
+    )
+}
+
 static TEST_COMMANDS: std::sync::Mutex<Vec<&CommandSpec>> = std::sync::Mutex::new(Vec::new());
 
 /// Test-only: register an extra command so UI integration tests can prove a pending
