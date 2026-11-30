@@ -2,6 +2,7 @@
 //! `data.sortAscending`) plus primitive editing commands (`cell.set`, `selection.set`).
 
 pub mod analysis;
+pub mod collab;
 pub mod controls;
 pub mod data;
 pub mod draw;
@@ -164,6 +165,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(file::specs());
+        v.extend(collab::specs());
         v.extend(edit::specs());
         v.extend(format::specs());
         v.extend(sheet::specs());
