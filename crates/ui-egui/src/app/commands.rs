@@ -201,8 +201,7 @@ impl SheetApp {
 
     /// Whether the command was refused because the session is read-only.
     fn refused_by_read_only(&self, id: &str) -> bool {
-        self.session.is_read_only()
-            && gridcraft_engine::find_command(id).is_some_and(|spec| !gridcraft_engine::cmd::allowed_in_read_only(id, spec))
+        self.session.refused_by_read_only(id)
     }
 
     /// UI-only commands (dialogs, view toggles that aren't saved in the file).

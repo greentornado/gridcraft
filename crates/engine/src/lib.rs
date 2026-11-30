@@ -751,6 +751,12 @@ impl Session {
         self.read_only
     }
 
+    /// Whether the command would be refused because the session is read-only: every command that
+    /// would change the workbook is refused, the ones that only look are not.
+    pub fn refused_by_read_only(&self, id: &str) -> bool {
+        self.read_only && find_command(id).is_some_and(|spec| !cmd::allowed_in_read_only(id, spec))
+    }
+
     /// Runs a command by id. Undoable commands record a history step when the workbook changed,
     /// unless an undo group is open on the document (the group then makes the step).
     /// Panics inside commands are caught and reported; the workbook is restored.
@@ -759,7 +765,7 @@ impl Session {
         // A read-only session refuses every command that would change the workbook, before the
         // command runs at all: the cell editor writes through the engine, so the check belongs
         // here and not in one front end.
-        if self.read_only && !cmd::allowed_in_read_only(id, spec) {
+        if self.refused_by_read_only(id) {
             return Err(EngineError::ReadOnly(id.to_string()));
         }
         if let Err(why) = (spec.enabled)(self) {
