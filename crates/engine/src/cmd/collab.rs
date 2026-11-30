@@ -27,7 +27,8 @@ pub fn specs() -> Vec<CommandSpec> {
 /// now (a macro, a script) would leave the workbook half changed if the mode turned on in the
 /// middle of it. The command is never refused by the mode it sets.
 fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
-    if s.depth() > 0 {
+    // A command run by another command (a macro's step, a script's step) is one level deeper.
+    if s.depth() > 1 {
         return Err(EngineError::Other(
             "The read-only mode cannot be turned on or off while a command is running.".into(),
         ));
