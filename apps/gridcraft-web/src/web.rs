@@ -59,6 +59,12 @@ pub fn start() {
                     } else if q.contains("sample") {
                         let _ = session.execute("file.new", serde_json::json!({"sample": "sales"}));
                     }
+                    // `?readonly=1`: the sheet is a viewer. Every command that would change the
+                    // workbook is refused; the sample is loaded before the mode is on, so there is
+                    // something to show.
+                    if matches!(query_param("readonly").as_deref(), Some("1" | "true")) {
+                        session.set_read_only(true);
+                    }
                     let mut services = services(inbox.clone(), cc.egui_ctx.clone());
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
