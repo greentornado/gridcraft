@@ -17,6 +17,7 @@ pub mod fill;
 pub mod io;
 pub mod links;
 pub mod macros;
+pub mod op;
 pub mod outline;
 pub mod paper;
 pub mod pivot;
@@ -43,6 +44,7 @@ pub use gridcraft_formula as formula;
 pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
+pub use op::{OpRecord, OpSink, OpWarning, OpWarningSink};
 pub use selection::Selection;
 pub use windows::{Target, TargetGuard, WindowState, WindowView};
 
@@ -100,7 +102,17 @@ pub struct HistoryEntry {
     pub retained_bytes: usize,
 }
 
-/// An undo group opened with [`Session::group_begin`]. Hand it back to [`Session::group_end`]
+/// The change an action made, waiting to be sent when the outermost command finishes: the
+/// change the other machines can apply.
+#[derive(Clone, Debug)]
+struct PendingOp {
+    id: String,
+    params: Json,
+    sheet: String,
+    doc: Option<u64>,
+}
+
+/// A group opened with [`Session::group_begin`]. Hand it back to [`Session::group_end`]
 /// (keep the changes as one undo step) or [`Session::group_rollback`] (undo them all).
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an undo group stays open until it is ended or rolled back"]
@@ -599,6 +611,24 @@ pub struct Session {
     /// The session is read-only: every command that would change the workbook is refused
     /// ([`Session::set_read_only`]).
     read_only: bool,
+    /// Where the changes this session makes are sent (none: the session keeps them to itself).
+    op_sink: Option<OpSink>,
+    /// Where the warnings about the changes this session does not carry are sent.
+    op_warning_sink: Option<OpWarningSink>,
+    /// The count of the ops this session has sent. It goes up by one per op and never falls,
+    /// whatever the journal does (the journal drops its oldest entries).
+    op_seq: u64,
+    /// The change the action in progress made, waiting to be sent when the outermost command
+    /// finishes: one action sends one op.
+    pending_op: Option<PendingOp>,
+    /// How many changes the action in progress made. More than one means the op alone cannot
+    /// tell the other machines everything that happened.
+    pending_changes: u32,
+    /// The warning the action in progress owes the other machines, waiting to be sent with it.
+    pending_warning: Option<OpWarning>,
+    /// While a change from another machine is being applied: the command it runs is not sent
+    /// on, and it is not an undo step of this session.
+    applying_remote: bool,
 }
 
 impl Session {
@@ -751,6 +781,102 @@ impl Session {
         self.read_only
     }
 
+    /// Sets where the session sends the changes it makes.
+    ///
+    /// After every command that changed the workbook, the session sends an [`OpRecord`] with
+    /// the command's id and its parameters, made explicit enough to be applied on another
+    /// machine (see [`op`]). A session with no sink keeps its changes to itself, as before.
+    pub fn set_op_sink(&mut self, sink: Option<OpSink>) {
+        self.op_sink = sink;
+    }
+
+    /// Sets where the session sends the warnings about the changes it does not carry.
+    ///
+    /// A command that changes the workbook in a way no op can describe (a paste, a fill, a
+    /// command the collaboration does not carry) sends a warning instead of an op: the other
+    /// machines need the whole file again.
+    pub fn set_op_warning_sink(&mut self, sink: Option<OpWarningSink>) {
+        self.op_warning_sink = sink;
+    }
+
+    /// How many ops the session has sent.
+    pub fn op_count(&self) -> u64 {
+        self.op_seq
+    }
+
+    /// Runs `f` as the application of a change from another machine: the command it runs is
+    /// not sent on, and it is not an undo step of this session.
+    pub(crate) fn while_applying_remote<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> R {
+        let was = self.applying_remote;
+        self.applying_remote = true;
+        let r = f(self);
+        self.applying_remote = was;
+        r
+    }
+
+    /// Records the change a command made, waiting to be sent when the outermost command
+    /// finishes.
+    fn record_op(&mut self, id: &str, uid: u64, wb: &Workbook, selection: &Selection, params: &Json, result: &Json) {
+        match op::emission(wb, selection, id, params, result) {
+            op::Emission::Op { id, params, sheet } => {
+                self.pending_op = Some(PendingOp { id, params, sheet, doc: Some(uid) });
+                self.pending_changes = self.pending_changes.saturating_add(1);
+            }
+            op::Emission::Unsupported(reason) => {
+                // The warning waits for the outermost command: a command run by another
+                // command does not warn twice.
+                if self.depth == 0 {
+                    self.pending_warning = Some(OpWarning { id: id.to_string(), reason });
+                }
+            }
+            op::Emission::Silent => {}
+        }
+    }
+
+    /// Records the change a command that ran made, so the other machines hear about it.
+    fn record_change(&mut self, id: &str, journal: bool, before: &Option<(u64, Arc<Workbook>, Selection)>, params: &Json, result: &Result<Json>) {
+        if !journal || !result.is_ok() || self.applying_remote {
+            return;
+        }
+        let Some((uid, wb, selection)) = before.as_ref() else { return };
+        let (uid, wb, selection) = (*uid, wb.clone(), selection.clone());
+        let outcome = result.as_ref().ok();
+        self.record_op(id, uid, &wb, &selection, &cmd::journal_params(params), outcome.unwrap_or(&Json::Null));
+    }
+
+    /// Sends what the action that just finished owes the other machines: the op for the
+    /// change it made, or the warning that it made a change they cannot follow.
+    fn send_pending(&mut self, id: &str, ok: bool) {
+        let op = self.pending_op.take();
+        let changes = std::mem::replace(&mut self.pending_changes, 0);
+        let warning = self.pending_warning.take();
+        // A command that failed changed nothing the other machines need.
+        if !ok {
+            return;
+        }
+        if changes > 1
+            && let Some(sink) = self.op_warning_sink.as_ref()
+        {
+            // The action made more than one change: the op carries one of them, and the other
+            // machines need the whole file to follow the rest.
+            sink(OpWarning {
+                id: id.to_string(),
+                reason: format!("`{id}` made {changes} changes at once: the other machines need the whole file again."),
+            });
+        }
+        if let Some(op) = op {
+            self.op_seq = self.op_seq.saturating_add(1);
+            let record = OpRecord { seq: self.op_seq, id: op.id, params: op.params, sheet: op.sheet, doc: op.doc };
+            if let Some(sink) = self.op_sink.as_ref() {
+                sink(record);
+            }
+        } else if let Some(warning) = warning
+            && let Some(sink) = self.op_warning_sink.as_ref()
+        {
+            sink(warning);
+        }
+    }
+
     /// Whether the command would be refused because the session is read-only: every command that
     /// would change the workbook is refused, the ones that only look are not.
     pub fn refused_by_read_only(&self, id: &str) -> bool {
@@ -820,6 +946,12 @@ impl Session {
         let requests_before = self.ui_requests.len();
         let marked = doc_uid.zip(start).map(|(uid, (_, len))| (uid, len));
         self.marks.extend(marked);
+        // A new action starts with nothing owed to the other machines.
+        if self.depth == 0 {
+            self.pending_op = None;
+            self.pending_changes = 0;
+            self.pending_warning = None;
+        }
         self.depth = self.depth.saturating_add(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
         self.depth = self.depth.saturating_sub(1);
@@ -910,11 +1042,14 @@ impl Session {
                     rec.attach_ran(ran);
                 }
             }
-            if self.journal_paused == 0 {
+            if self.journal_paused == 0 && !self.applying_remote {
                 self.push_journal(id, cmd::journal_params(&params));
                 recent::note(&mut self.prefs.recent_functions, id, &params);
             }
         }
+        // The change the command made, in a form another machine can apply: it waits for the
+        // outermost command to finish, so one action sends one op.
+        self.record_change(id, spec.journal, &before, &params, &result);
         // Inside an undo group the group owns the step. A command that ended a group open before
         // it leaves the group its step and makes one of its own for what it changed after the end.
         // A command that opened and closed its own groups makes one step of its own, which
@@ -927,48 +1062,52 @@ impl Session {
             && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid)
             && !Arc::ptr_eq(&d.wb, &wb)
         {
-            let label = spec.label.trim_end_matches('…').to_string();
-            if in_group_now {
-                // A group this command opened and left open (a debugger's start) takes the
-                // command's start as its own, so what the command changed before opening it is
-                // part of the group's step and not a step of its own.
-                if !was_open
-                    && let Some((_, len)) = start
-                    && let Some(g) = self.groups.iter_mut().filter(|g| g.doc == uid && g.id >= first_group).min_by_key(|g| g.id)
-                {
-                    g.start = len;
-                    g.wb = wb;
-                    g.selection = sel;
-                }
-            } else if epoch_changed && was_open {
-                // The group it ended made its step; changes after the end, whether direct or by
-                // nested commands, are the command's own step from where the group ended.
-                if let Some(step) = self.group_step.as_ref().filter(|g| g.doc == uid)
-                    && (d.undo.len() > step.len || !Arc::ptr_eq(&step.after, &d.wb))
-                {
-                    d.undo.truncate(step.len);
-                    push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone());
+            // A change from another machine is not an undo step of this session: the receiver
+            // undoes its own last change, not somebody else's.
+            if !self.applying_remote {
+                let label = spec.label.trim_end_matches('…').to_string();
+                if in_group_now {
+                    // A group this command opened and left open (a debugger's start) takes the
+                    // command's start as its own, so what the command changed before opening it is
+                    // part of the group's step and not a step of its own.
+                    if !was_open
+                        && let Some((_, len)) = start
+                        && let Some(g) = self.groups.iter_mut().filter(|g| g.doc == uid && g.id >= first_group).min_by_key(|g| g.id)
+                    {
+                        g.start = len;
+                        g.wb = wb;
+                        g.selection = sel;
+                    }
+                } else if epoch_changed && was_open {
+                    // The group it ended made its step; changes after the end, whether direct or by
+                    // nested commands, are the command's own step from where the group ended.
+                    if let Some(step) = self.group_step.as_ref().filter(|g| g.doc == uid)
+                        && (d.undo.len() > step.len || !Arc::ptr_eq(&step.after, &d.wb))
+                    {
+                        d.undo.truncate(step.len);
+                        push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone());
+                        d.redo.clear();
+                    }
+                } else {
+                    let mut label = label;
+                    if epoch_changed && let Some((_, len)) = start {
+                        // A command whose only step is its group's keeps that name ("Run Macro: Totals").
+                        // That is so only when the one entry the command added is a group's step from
+                        // the command's own start to its own result: an entry a nested command made,
+                        // a group step of an earlier command (undone since), or a group's step that
+                        // the command edited past all name the step after the command instead.
+                        if d.undo.len() == len + 1
+                            && let Some(last) = d.undo.last()
+                            && Arc::ptr_eq(&last.wb, &wb)
+                            && self.group_step.as_ref().is_some_and(|g| g.doc == uid && g.stepped && Arc::ptr_eq(&g.after, &d.wb))
+                        {
+                            label = last.label.clone();
+                        }
+                        d.undo.truncate(len);
+                    }
+                    push_entry(&mut d.undo, label, wb, &d.wb, sel);
                     d.redo.clear();
                 }
-            } else {
-                let mut label = label;
-                if epoch_changed && let Some((_, len)) = start {
-                    // A command whose only step is its group's keeps that name ("Run Macro: Totals").
-                    // That is so only when the one entry the command added is a group's step from
-                    // the command's own start to its own result: an entry a nested command made,
-                    // a group step of an earlier command (undone since), or a group's step that
-                    // the command edited past all name the step after the command instead.
-                    if d.undo.len() == len + 1
-                        && let Some(last) = d.undo.last()
-                        && Arc::ptr_eq(&last.wb, &wb)
-                        && self.group_step.as_ref().is_some_and(|g| g.doc == uid && g.stepped && Arc::ptr_eq(&g.after, &d.wb))
-                    {
-                        label = last.label.clone();
-                    }
-                    d.undo.truncate(len);
-                }
-                push_entry(&mut d.undo, label, wb, &d.wb, sel);
-                d.redo.clear();
             }
             // Inside a group the redo history waits for the group: `group_end` clears it when the
             // group becomes a step, and `group_rollback` puts it back as it was.
@@ -979,6 +1118,8 @@ impl Session {
         if self.depth == 0 {
             self.trim_history();
             self.group_step = None;
+            // The action is over: what it owes the other machines goes out now.
+            self.send_pending(id, result.is_ok());
         } else if let Some(uid) = doc_uid {
             self.bound_tail(uid);
         }

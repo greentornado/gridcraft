@@ -1,24 +1,41 @@
-//! Collaboration: the read-only mode a host page turns on for a viewer.
+//! Collaboration: the read-only mode a host page turns on for a viewer, and the change
+//! another machine sends.
 //!
 //! The mode belongs to the session, not to a workbook: while it is on, every command that would
 //! change the workbook is refused ([`Session::execute`]), and the ones that only look, move the
 //! view or the selection still run.
+//!
+//! [`collab.apply`] applies a change another machine made. The change arrives as an op (see
+//! [`crate::op`]): the command that ran and the parameters it ran with, made explicit by the
+//! machine that sent it. The receiver keeps its own view (its selection, the sheet it shows)
+//! and its own undo history: the change is not a step of its own.
 
 use serde_json::{Value as Json, json};
 
-use super::{CommandSpec, EngineError, Result, always, bool_param, cmd};
+use super::{CommandSpec, EngineError, Result, always, bad, bool_param, cmd};
 use crate::Session;
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!(
-        query "collab.setReadOnly",
-        "Read Only",
-        [],
-        None,
-        "{on?: bool} (without `on` it turns the mode the other way) → {on}: the workbook is read-only, so every command that would change it is refused",
-        always,
-        set_read_only
-    )]
+    vec![
+        cmd!(
+            query "collab.setReadOnly",
+            "Read Only",
+            [],
+            None,
+            "{on?: bool} (without `on` it turns the mode the other way) → {on}: the workbook is read-only, so every command that would change it is refused",
+            always,
+            set_read_only
+        ),
+        cmd!(
+            noundo "collab.apply",
+            "Apply Change From Another Machine",
+            [],
+            None,
+            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string} → {applied: true, id, origin}",
+            always,
+            apply
+        ),
+    ]
 }
 
 /// Turns the read-only mode on or off.
@@ -36,4 +53,44 @@ fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
     let on = bool_param(p, "on").unwrap_or(!s.is_read_only());
     s.set_read_only(on);
     Ok(json!({ "on": on }))
+}
+
+/// Applies a change another machine made.
+///
+/// The op names the command and the parameters it ran with. The parameters name the sheet and
+/// the range the command worked on (the machine that sent it wrote them out, because its
+/// selection is not ours), so the change lands on the same cells here.
+///
+/// The receiver keeps its own view: its selection and the sheet it shows are put back as they
+/// were, and the change is not an undo step of this session — Undo here undoes the receiver's
+/// own last change, not somebody else's.
+fn apply(s: &mut Session, p: &Json) -> Result<Json> {
+    let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.apply", "missing `op`"))?;
+    let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.apply", "missing `op.id`"))?;
+    if !crate::op::carried(id) {
+        return Err(EngineError::Other(format!("`{id}` is not a change another machine can send.")));
+    }
+    let mut params = op.get("params").cloned().unwrap_or_else(|| Json::Object(Default::default()));
+    // The op names the sheet it worked on. The parameters name it too, but a command that
+    // takes no sheet parameter gets it here.
+    if let Some(sheet) = op.get("sheet").and_then(Json::as_str)
+        && !params.get("sheet").is_some_and(|v| !v.is_null())
+    {
+        params = crate::op::with(&params, &[("sheet", Json::String(sheet.to_string()))]);
+    }
+    // The view the receiver shows: it keeps it, whatever the change does to the workbook.
+    let before = s.doc().ok().map(|d| (d.selection.clone(), d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default()));
+    let outcome = s.while_applying_remote(|s| s.execute(id, params));
+    if let Some((selection, sheet)) = before
+        && let Some(d) = s.active_mut()
+    {
+        d.selection = selection;
+        // The sheet it shows is its own: a sheet the change added or took away moves it, and
+        // the sheet it showed before is the one it shows again.
+        if let Some(i) = d.wb.sheet_index(&sheet) {
+            d.wb.set_active_sheet(i);
+        }
+    }
+    outcome?;
+    Ok(json!({ "applied": true, "id": id, "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default() }))
 }
