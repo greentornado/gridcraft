@@ -31,6 +31,7 @@ pub mod selection;
 pub mod tables;
 pub mod windows;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gridcraft_calc::Calc;
@@ -633,8 +634,8 @@ pub struct Session {
     /// whatever the journal does (the journal drops its oldest entries).
     op_seq: u64,
     /// The state of the collaboration: the changes this session is waiting for, and the workbook
-    /// the other machines last confirmed (see [`op_rebase`]).
-    rebase: Option<Rebase>,
+    /// the other machines last confirmed, one set per workbook (see [`op_rebase`]).
+    rebases: HashMap<u64, Rebase>,
     /// The session is behind the other machines: the whole file is needed again before it can
     /// follow them (see [`op_rebase`]).
     needs_resync: bool,
@@ -934,15 +935,17 @@ impl Session {
     ///
     /// The workbook as it was before the change is the state the other machines have, when this
     /// session starts waiting.
+    ///
+    /// Each workbook has its own waiting list: a session that opens another workbook keeps the
+    /// changes that were waiting in the first one.
     fn wait_for_answer(&mut self, op: OpRecord, base: Arc<Workbook>) {
         let doc = op.doc.unwrap_or_default();
-        let rebase = self
-            .rebase
-            .get_or_insert_with(|| Rebase { doc, confirmed: base.clone(), pending: Vec::new(), last_server_seq: None });
-        if rebase.doc != doc {
-            // Another workbook: the collaboration starts again on it.
-            *rebase = Rebase { doc, confirmed: base, pending: Vec::new(), last_server_seq: None };
-        }
+        let rebase = self.rebases.entry(doc).or_insert_with(|| Rebase {
+            doc,
+            confirmed: base.clone(),
+            pending: Vec::new(),
+            last_server_seq: None,
+        });
         rebase.pending.push(op);
         if rebase.pending.len() > op_rebase::MAX_PENDING {
             // The session cannot keep every change and move it onto the new workbook: the whole

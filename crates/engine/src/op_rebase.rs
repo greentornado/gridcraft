@@ -16,8 +16,9 @@
 //! starts from the confirmed workbook again, and the pending changes are put back on top of it,
 //! moved onto the grid the change left behind.
 //!
-//! The state belongs to one workbook: a session that starts another one begins again, and the
-//! changes that were waiting in the first one are forgotten.
+//! Each workbook has its own state: the changes a session is waiting for in one workbook are
+//! not forgotten when it opens another one, and the answer that confirms one of them is about
+//! the workbook it was made in.
 
 use std::sync::Arc;
 
@@ -190,24 +191,21 @@ impl Session {
         }
         let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
         // The state of the collaboration: the workbook the other machines have, and the changes
-        // that are waiting for an answer.
-        self.begin_rebase(uid);
+        // that are waiting for an answer. Each workbook has its own.
+        self.rebase_of(uid);
         // The view the receiver shows: it keeps it, whatever the change does to the workbook.
         let view = self.view();
         // The workbook goes back to the state the other machines confirmed.
-        self.reset_to_confirmed();
+        self.reset_to_confirmed(uid);
         // The look of the sheets is the receiver's own: it comes back with the workbook.
         self.restore_looks(&view);
         // The change lands on it.
         let landed = apply_change(self, &remote);
         // The confirmed workbook is the one with the change on it.
-        self.confirm_now();
+        self.confirm_now(uid);
         // The changes that were waiting move onto the new workbook.
         let mut outcome = Rebased::default();
-        let waiting = match self.rebase.as_mut() {
-            Some(rebase) => std::mem::take(&mut rebase.pending),
-            None => Vec::new(),
-        };
+        let waiting = self.rebases.get_mut(&uid).map(|rebase| std::mem::take(&mut rebase.pending)).unwrap_or_default();
         let mut kept: Vec<OpRecord> = Vec::new();
         for op in waiting {
             // A change that did not land changes nothing, so the waiting changes stay as they are.
@@ -227,10 +225,10 @@ impl Session {
                 }
             }
         }
-        if let Some(rebase) = self.rebase.as_mut() {
+        if let Some(rebase) = self.rebases.get_mut(&uid) {
             rebase.pending = kept;
         }
-        outcome.kept = self.rebase.as_ref().map(|r| r.pending.len()).unwrap_or(0);
+        outcome.kept = self.rebases.get(&uid).map(|rebase| rebase.pending.len()).unwrap_or(0);
         // The steps this session kept are snapshots of a workbook the rebase has left behind:
         // the workbook went back to the confirmed state and the waiting changes were put on it
         // again, so the history goes with the change, as it does for `collab.apply`.
@@ -251,27 +249,34 @@ impl Session {
     /// part of the workbook the other machines have now. The change has to be the next one
     /// waiting — the server confirms the changes in the order it gave them — so an answer for
     /// another change is refused.
+    ///
+    /// The answer is about the workbook the change was made in: a session with more than one
+    /// workbook open confirms a change on the one it belongs to.
     pub fn collab_ack(&mut self, seq: u64) -> Result<()> {
-        let Some(rebase) = self.rebase.as_ref() else {
+        // The change the answer is about, and the workbook it was made in.
+        let found = self
+            .rebases
+            .iter()
+            .find_map(|(doc, rebase)| rebase.pending.iter().position(|op| op.seq == seq).map(|index| (*doc, index)));
+        let Some((doc, index)) = found else {
             return Err(EngineError::Other("No change is waiting for an answer.".into()));
         };
-        let Some(op) = rebase.pending.first() else {
-            return Err(EngineError::Other("No change is waiting for an answer.".into()));
-        };
-        if op.seq != seq {
+        if index != 0 {
+            let first = self.rebases.get(&doc).and_then(|rebase| rebase.pending.first()).map(|op| op.seq).unwrap_or(seq);
             return Err(EngineError::Other(format!(
-                "The change {seq} is not the next one waiting for an answer ({} is).",
-                op.seq
+                "The change {seq} is not the next one waiting for an answer ({first} is)."
             )));
         }
-        let op = op.clone();
+        let Some(op) = self.rebases.get(&doc).and_then(|rebase| rebase.pending.first()).cloned() else {
+            return Err(EngineError::Other("No change is waiting for an answer.".into()));
+        };
         // The confirmed workbook moves on: the change is part of the workbook the other machines
         // have. A change that cannot be put on it leaves the two apart, and the host is told.
-        if let Err(e) = self.advance_confirmed(&op) {
+        if let Err(e) = self.advance_confirmed(doc, &op) {
             self.warn_op(&op.id, format!("the confirmed change could not be applied: {e} (`resync_needed`)"));
         }
         // The change is not waiting any more.
-        if let Some(rebase) = self.rebase.as_mut() {
+        if let Some(rebase) = self.rebases.get_mut(&doc) {
             rebase.pending.remove(0);
         }
         Ok(())
@@ -285,16 +290,14 @@ impl Session {
     /// a change the server sends again is left alone.
     pub fn collab_resynced(&mut self, server_seq: Option<u64>) -> Result<()> {
         let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
-        self.begin_rebase(uid);
         let workbook = self.active().map(|d| d.wb.clone());
-        if let Some(rebase) = self.rebase.as_mut() {
-            rebase.pending.clear();
-            if let Some(workbook) = workbook {
-                rebase.confirmed = workbook;
-            }
-            if let Some(seq) = server_seq {
-                rebase.last_server_seq = Some(seq);
-            }
+        let rebase = self.rebase_of(uid);
+        rebase.pending.clear();
+        if let Some(workbook) = workbook {
+            rebase.confirmed = workbook;
+        }
+        if let Some(seq) = server_seq {
+            rebase.last_server_seq = Some(seq);
         }
         self.needs_resync = false;
         self.resync_reason = None;
@@ -308,10 +311,7 @@ impl Session {
     /// one.
     pub fn collab_set_base(&mut self, server_seq: u64) -> Result<()> {
         let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
-        self.begin_rebase(uid);
-        if let Some(rebase) = self.rebase.as_mut() {
-            rebase.last_server_seq = Some(server_seq);
-        }
+        self.rebase_of(uid).last_server_seq = Some(server_seq);
         Ok(())
     }
 
@@ -319,29 +319,32 @@ impl Session {
     /// why, how many changes are waiting for an answer, and the number the server gave the last
     /// change it sent.
     pub fn collab_status(&self) -> CollabStatus {
+        let rebase = self.active().and_then(|d| self.rebases.get(&d.uid));
         CollabStatus {
             needs_resync: self.needs_resync,
             reason: self.resync_reason.clone(),
-            pending: self.rebase.as_ref().map(|rebase| rebase.pending.len()).unwrap_or(0),
-            last_server_seq: self.rebase.as_ref().and_then(|rebase| rebase.last_server_seq),
+            pending: rebase.map(|rebase| rebase.pending.len()).unwrap_or(0),
+            last_server_seq: rebase.and_then(|rebase| rebase.last_server_seq),
         }
     }
 
-    /// Starts the state of the collaboration on `uid`, if it is not started yet.
+    /// The state of the collaboration on the workbook `uid`, begun if it is not begun yet.
     ///
-    /// A session that starts another workbook begins again on it: the changes that were waiting
-    /// in the first one are forgotten.
-    fn begin_rebase(&mut self, uid: u64) {
-        if self.rebase.as_ref().is_some_and(|rebase| rebase.doc == uid) {
-            return;
-        }
-        let Some(confirmed) = self.active().map(|d| d.wb.clone()) else { return };
-        self.rebase = Some(Rebase { doc: uid, confirmed, pending: Vec::new(), last_server_seq: None });
+    /// Each workbook has its own state: a session that opens another one keeps the changes that
+    /// were waiting in the first one.
+    fn rebase_of(&mut self, uid: u64) -> &mut Rebase {
+        let base = self.active().map(|d| d.wb.clone());
+        self.rebases.entry(uid).or_insert_with(|| Rebase {
+            doc: uid,
+            confirmed: base.clone().unwrap_or_else(|| Arc::new(Workbook::new())),
+            pending: Vec::new(),
+            last_server_seq: None,
+        })
     }
 
     /// Puts the workbook back to the state the other machines confirmed.
-    fn reset_to_confirmed(&mut self) {
-        let Some(confirmed) = self.rebase.as_ref().map(|rebase| rebase.confirmed.clone()) else { return };
+    fn reset_to_confirmed(&mut self, uid: u64) {
+        let Some(confirmed) = self.rebases.get(&uid).map(|rebase| rebase.confirmed.clone()) else { return };
         let Some(d) = self.active_mut() else { return };
         if !Arc::ptr_eq(&d.wb, &confirmed) {
             d.wb = confirmed;
@@ -351,9 +354,9 @@ impl Session {
     }
 
     /// The confirmed workbook is the one on the screen now.
-    fn confirm_now(&mut self) {
+    fn confirm_now(&mut self, uid: u64) {
         let Some(wb) = self.active().map(|d| d.wb.clone()) else { return };
-        if let Some(rebase) = self.rebase.as_mut() {
+        if let Some(rebase) = self.rebases.get_mut(&uid) {
             rebase.confirmed = wb;
         }
     }
@@ -362,12 +365,23 @@ impl Session {
     ///
     /// The workbook on the screen holds the same changes, so it comes back afterwards: the
     /// change moves from the waiting list into the confirmed workbook, not into the screen.
-    fn advance_confirmed(&mut self, op: &OpRecord) -> Result<()> {
-        let Some(confirmed) = self.rebase.as_ref().map(|rebase| rebase.confirmed.clone()) else {
+    ///
+    /// The change is put on the workbook of `doc`: a session with more than one workbook open
+    /// confirms a change on the one it was made in.
+    fn advance_confirmed(&mut self, doc: u64, op: &OpRecord) -> Result<()> {
+        let Some(confirmed) = self.rebases.get(&doc).map(|rebase| rebase.confirmed.clone()) else {
             return Err(EngineError::Other("No change is waiting for an answer.".into()));
         };
+        let Some(index) = self.document_index(doc) else { return Err(EngineError::NoDocument) };
+        // The workbook the change belongs to is the one on the screen while it is put on the
+        // confirmed workbook.
+        let was = self.active;
+        self.active = index;
         let (working, selection, revision) = {
-            let Some(d) = self.active_mut() else { return Err(EngineError::NoDocument) };
+            let Some(d) = self.active_mut() else {
+                self.active = was;
+                return Err(EngineError::NoDocument);
+            };
             let working = std::mem::replace(&mut d.wb, confirmed);
             d.calc.rebuild(&d.wb);
             (working, d.selection.clone(), d.revision)
@@ -380,8 +394,9 @@ impl Session {
             d.selection = selection;
             d.revision = revision;
         }
+        self.active = was;
         outcome?;
-        if let (Some(rebase), Some(wb)) = (self.rebase.as_mut(), new_confirmed) {
+        if let (Some(rebase), Some(wb)) = (self.rebases.get_mut(&doc), new_confirmed) {
             rebase.confirmed = wb;
         }
         Ok(())

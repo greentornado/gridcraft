@@ -120,3 +120,27 @@ fn a_session_that_collaborates_with_nobody_never_needs_the_whole_file_again() {
     assert_eq!(status["needsResync"], json!(false));
     assert_eq!(status["pending"], json!(0));
 }
+
+#[test]
+fn the_changes_of_two_workbooks_wait_on_their_own() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    // A change in the first workbook.
+    s.execute("cell.set", json!({"cell": "A1", "input": "first"})).unwrap();
+    let first = ops.lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().clone();
+    // Another workbook, and a change in it.
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "A1", "input": "second"})).unwrap();
+    let second = ops.lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().clone();
+    // Back to the first workbook: its change is still waiting there.
+    s.set_active(0);
+    assert_eq!(pending(&mut s), 1, "the first workbook's change waits");
+    // The answer for that change is about the workbook it was made in.
+    s.execute("collab.ack", json!({"seq": first.seq})).unwrap();
+    assert_eq!(pending(&mut s), 0, "the first workbook's change is confirmed");
+    // The change of the second workbook is still waiting there.
+    s.set_active(1);
+    assert_eq!(pending(&mut s), 1, "the second workbook's change still waits");
+    s.execute("collab.ack", json!({"seq": second.seq})).unwrap();
+    assert_eq!(pending(&mut s), 0, "and it is confirmed too");
+}
