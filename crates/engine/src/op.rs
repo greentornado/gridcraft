@@ -11,8 +11,8 @@
 //! any other way is not carried: the session says so through the warning channel
 //! ([`Session::set_op_warning_sink`]), and the other machines need the whole file again.
 
-use gridcraft_core::{CellRef, RangeRef, col_to_letters};
-use gridcraft_model::Workbook;
+use gridcraft_core::{CellRef, RangeRef, Value, col_to_letters};
+use gridcraft_model::{Cell, Color, PatternType, StyleId, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -57,10 +57,26 @@ pub type OpWarningSink = Box<dyn Fn(OpWarning) + Send + Sync>;
 pub(crate) enum Emission {
     /// The op to send.
     Op { id: String, params: Json, sheet: String },
+    /// The ops to send, in order: a change that empties a place, then one that fills it.
+    Ops(Vec<Emitted>),
     /// Nothing to send: the command changes nothing the other machines need to know.
     Silent,
     /// The command changes the workbook in a way the collaboration does not carry.
     Unsupported(String),
+}
+
+/// One change to send: the command's id, its parameters and the sheet it worked on.
+#[derive(Clone, Debug)]
+pub(crate) struct Emitted {
+    pub id: String,
+    pub params: Json,
+    pub sheet: String,
+}
+
+impl Emitted {
+    fn new(id: &str, params: Json, sheet: &str) -> Emitted {
+        Emitted { id: id.to_string(), params, sheet: sheet.to_string() }
+    }
 }
 
 /// The commands the collaboration carries: the ones whose effect another machine can reproduce
@@ -69,14 +85,22 @@ pub(crate) enum Emission {
 /// The list is the small one a first version can carry: entering and clearing cells, the font
 /// and the alignment, the number format, the size of the lines, inserting and deleting them,
 /// the sheets themselves, and the fills. A fill names the cells it fills (and the cells it
-/// comes from), so the other machine fills the same ones. Everything else either reads this
-/// machine's own state (the clipboard, the selection) or changes the workbook in a way the op
-/// cannot describe.
+/// comes from), so the other machine fills the same ones.
+///
+/// A paste, a move and a flash fill are carried too, but not by their own parameters: they are
+/// carried by the state they leave behind, written out as [`range.writeCells`]. The other
+/// machine has no clipboard to read and no pattern to guess, so the sender says what the cells
+/// hold afterwards.
 pub(crate) fn carried(id: &str) -> bool {
     matches!(
         id,
         "cell.set"
             | "range.setValues"
+            | "range.writeCells"
+            | "edit.paste"
+            | "edit.pasteSpecial"
+            | "range.move"
+            | "edit.flashFill"
             | "edit.clearAll"
             | "edit.clearFormats"
             | "edit.clearContents"
@@ -146,9 +170,7 @@ pub(crate) fn local_only(id: &str) -> bool {
 /// Why a command that is not carried is not carried.
 fn unsupported_reason(id: &str) -> String {
     let what = match id {
-        "edit.paste" | "edit.pasteSpecial" => "pastes what is on this machine's clipboard",
-        "edit.flashFill" => "guesses the pattern from the data beside the selection",
-        "range.move" | "home.insertCopiedCells" => "moves cells with this machine's clipboard",
+        "home.insertCopiedCells" => "moves cells with this machine's clipboard",
         "file.open" | "file.new" | "file.close" => "replaces the workbook",
         _ => "changes the workbook in a way the collaboration does not carry",
     };
@@ -300,12 +322,169 @@ pub(crate) fn with(params: &Json, sets: &[(&str, Json)]) -> Json {
     Json::Object(map)
 }
 
+/// The most cells one carried block holds. A bigger block is not carried: the op would be
+/// bigger than the change it describes.
+const MAX_CARRIED_CELLS: u64 = 100_000;
+
+/// The cell as the other machine can write it: what it holds and the format it wears.
+///
+/// `None` when the cell holds something the op cannot carry: a picture, a Python cell, a value
+/// that is not a number, or a format the op does not know.
+fn cell_state(wb: &Workbook, sheet: usize, at: CellRef) -> Option<Json> {
+    let sh = wb.sheet(sheet)?;
+    // A picture in a cell is content the op cannot carry.
+    if sh.cell_pictures.contains_key(&at) {
+        return None;
+    }
+    let Some(cell) = sh.cell(at) else {
+        // The cell is not there: the other machine clears it.
+        return Some(Json::Null);
+    };
+    // A Python cell's code is not a formula.
+    if cell.py.is_some() {
+        return None;
+    }
+    let style = style_patch(wb, cell.style)?;
+    let mut obj = serde_json::Map::new();
+    if let Some(f) = &cell.formula {
+        // The formula as it stands, already adjusted for the cell it is in.
+        obj.insert("input".into(), json!(format!("={}", f.text)));
+    } else {
+        match &cell.value {
+            Value::Empty => {}
+            Value::Number(n) => {
+                if !n.is_finite() {
+                    return None;
+                }
+                obj.insert("value".into(), json!(n));
+            }
+            Value::Text(t) => {
+                obj.insert("value".into(), json!(t.as_ref()));
+            }
+            Value::Bool(b) => {
+                obj.insert("value".into(), json!(b));
+            }
+            Value::Error(e) => {
+                obj.insert("error".into(), json!(e.as_str()));
+            }
+            Value::Array(_) => return None,
+        }
+    }
+    obj.insert("style".into(), style);
+    Some(Json::Object(obj))
+}
+
+/// The format of a cell as the op carries it: the attributes that differ from the workbook's own
+/// default.
+///
+/// `None` when the format says more than the op carries (a border, an alignment, a font of its
+/// own): the change is then not carried at all, rather than carried wrongly.
+fn style_patch(wb: &Workbook, style: StyleId) -> Option<Json> {
+    let default = wb.styles.get(StyleId::DEFAULT);
+    let st = wb.styles.get(style);
+    let mut obj = serde_json::Map::new();
+    if st.num_fmt != default.num_fmt {
+        obj.insert("numFmt".into(), json!(st.num_fmt.as_str()));
+    }
+    if st.font.bold != default.font.bold {
+        obj.insert("bold".into(), json!(st.font.bold));
+    }
+    if st.font.italic != default.font.italic {
+        obj.insert("italic".into(), json!(st.font.italic));
+    }
+    if st.font.color != default.font.color {
+        let Color::Rgb(v) = st.font.color else { return None };
+        obj.insert("fontColor".into(), json!(format!("#{v:06X}")));
+    }
+    if st.fill != default.fill {
+        let (PatternType::Solid, Color::Rgb(v)) = (st.fill.pattern, st.fill.fg) else { return None };
+        obj.insert("fillColor".into(), json!(format!("#{v:06X}")));
+    }
+    // The parts the op does not carry: the format has to be the default's in every other way.
+    if st.font.name != default.font.name
+        || st.font.size != default.font.size
+        || st.font.underline != default.font.underline
+        || st.font.strike != default.font.strike
+        || st.font.vert != default.font.vert
+        || st.font.charset != default.font.charset
+        || st.font.family != default.font.family
+        || st.font.minor != default.font.minor
+        || st.font.outline != default.font.outline
+        || st.borders != default.borders
+        || st.align != default.align
+        || st.protection != default.protection
+        || st.dxf_stated != default.dxf_stated
+    {
+        return None;
+    }
+    Some(Json::Object(obj))
+}
+
+/// The cells of an area as the other machine can write them.
+fn cells_of(wb: &Workbook, sheet: usize, area: RangeRef) -> Option<Vec<Json>> {
+    let mut rows = Vec::new();
+    for r in area.start.row..=area.end.row {
+        let mut row = Vec::new();
+        for c in area.start.col..=area.end.col {
+            row.push(cell_state(wb, sheet, CellRef::new(r, c))?);
+        }
+        rows.push(Json::Array(row));
+    }
+    Some(rows)
+}
+
+/// The cells of an area as the other machine can write them: the cells the command changed, and
+/// the cells it left as they are.
+fn cells_of_changed(before: &Workbook, after: &Workbook, sheet: usize, area: RangeRef) -> Option<Vec<Json>> {
+    let mut rows = Vec::new();
+    for r in area.start.row..=area.end.row {
+        let mut row = Vec::new();
+        for c in area.start.col..=area.end.col {
+            let at = CellRef::new(r, c);
+            let was = before.sheet(sheet).and_then(|sh| sh.cell(at));
+            let now = after.sheet(sheet).and_then(|sh| sh.cell(at));
+            if same_content(was, now) {
+                row.push(json!({"unchanged": true}));
+            } else {
+                row.push(cell_state(after, sheet, at)?);
+            }
+        }
+        rows.push(Json::Array(row));
+    }
+    Some(rows)
+}
+
+/// Whether two cells hold the same thing.
+fn same_content(a: Option<&Cell>, b: Option<&Cell>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.value == b.value && a.formula.as_ref().map(|f| f.text.as_str()) == b.formula.as_ref().map(|f| f.text.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// What a command that ran changed: the workbook and the selection as they were before it ran,
+/// and the ones it left behind.
+pub(crate) struct Change<'a> {
+    /// The workbook before the command ran.
+    pub before: &'a std::sync::Arc<Workbook>,
+    /// The selection before the command ran.
+    pub selection: &'a Selection,
+    /// The workbook and the selection after the command ran.
+    pub after: Option<(&'a Workbook, &'a Selection)>,
+}
+
 /// What a command that ran says about the change it made.
 ///
-/// `wb` and `selection` are the workbook and the selection as they were before the command ran:
-/// the command may have changed both (a new sheet resets the selection), and the op has to
-/// describe the change as it was made.
-pub(crate) fn emission(wb: &Workbook, selection: &Selection, id: &str, params: &Json, result: &Json) -> Emission {
+/// The workbook and the selection are as they were before the command ran: the command may have
+/// changed both (a new sheet resets the selection), and the op has to describe the change as it
+/// was made. `after` is the state the command left behind: a change the other machine cannot
+/// work out for itself (a paste, a move, a flash fill) is described by the cells it left, not
+/// by the parameters it ran with.
+pub(crate) fn emission(change: &Change<'_>, id: &str, params: &Json, result: &Json) -> Emission {
+    let (wb, selection, after) = (change.before.as_ref(), change.selection, change.after);
     if !carried(id) {
         return if local_only(id) { Emission::Silent } else { Emission::Unsupported(unsupported_reason(id)) };
     }
@@ -329,6 +508,98 @@ pub(crate) fn emission(wb: &Workbook, selection: &Selection, id: &str, params: &
         // Writing a block of cells: the block it started at.
         "range.setValues" => {
             Emission::Op { id: id.into(), params: with(params, &[("range", json!(first_area(selection, params))), ("sheet", json!(name))]), sheet: name }
+        }
+        // Writing a block of cells as they are: the block, the cells and the sheet.
+        "range.writeCells" => {
+            let area = fill_area(selection, params);
+            Emission::Op {
+                id: id.into(),
+                params: with(params, &[("range", json!(area.a1())), ("sheet", json!(name))]),
+                sheet: name,
+            }
+        }
+        // A paste, a move: the cells the paste wrote, as they stand now. The other machine has
+        // no clipboard to read, so the state the paste left behind is what it is given.
+        "edit.paste" | "edit.pasteSpecial" | "range.move" => {
+            // Only the pastes that write cells are carried: a paste of formats alone, of notes
+            // or of column widths says nothing about the cells.
+            if id == "edit.pasteSpecial" {
+                let what = str_param(params, "what").unwrap_or("all");
+                if !matches!(what, "all" | "values" | "formulas") {
+                    return Emission::Unsupported(format!(
+                        "`{id}` pastes {what}, which the collaboration does not carry: the other machines need the whole file again."
+                    ));
+                }
+            }
+            let Some((after, after_selection)) = after else {
+                return Emission::Unsupported(unsupported_reason(id));
+            };
+            let area = after_selection.current();
+            if area.count() > MAX_CARRIED_CELLS {
+                return Emission::Unsupported(format!(
+                    "`{id}` writes {} cells, more than the collaboration carries: the other machines need the whole file again.",
+                    area.count()
+                ));
+            }
+            let Some(cells) = cells_of(after, sheet, area) else {
+                return Emission::Unsupported(format!(
+                    "`{id}` writes a cell the collaboration cannot carry (a picture, a Python cell or a format it does not know): the other machines need the whole file again."
+                ));
+            };
+            let mut ops = Vec::new();
+            // A cut empties the place the cells came from: the other machine empties it too.
+            // The emptying comes first, as the cut does: the cells land on top of it.
+            if let Some(cleared) = result.get("cleared") {
+                let range = cleared.get("range").and_then(Json::as_str).unwrap_or_default();
+                let sheet_name = cleared.get("sheet").and_then(Json::as_str).unwrap_or_default();
+                let Some(cleared_area) = RangeRef::parse(range) else {
+                    return Emission::Unsupported(format!("`{id}` does not say which cells it emptied: the other machines need the whole file again."));
+                };
+                let Some(index) = after.sheet_index(sheet_name) else {
+                    return Emission::Unsupported(format!("`{id}` emptied cells on a sheet that is not there: the other machines need the whole file again."));
+                };
+                let Some(cells) = cells_of(after, index, cleared_area) else {
+                    return Emission::Unsupported(format!(
+                        "`{id}` writes a cell the collaboration cannot carry (a picture, a Python cell or a format it does not know): the other machines need the whole file again."
+                    ));
+                };
+                ops.push(Emitted::new(
+                    "range.writeCells",
+                    json!({"sheet": sheet_name, "range": cleared_area.a1(), "cells": cells}),
+                    sheet_name,
+                ));
+            }
+            ops.push(Emitted::new("range.writeCells", json!({"sheet": name, "range": area.a1(), "cells": cells}), &name));
+            Emission::Ops(ops)
+        }
+        // A flash fill: the cells it filled, as they stand now. The other machine has no pattern
+        // to guess, so the state the fill left behind is what it is given.
+        "edit.flashFill" => {
+            let Some((after, _)) = after else {
+                return Emission::Unsupported(unsupported_reason(id));
+            };
+            let Some(text) = result.get("range").and_then(Json::as_str) else {
+                return Emission::Unsupported(format!("`{id}` does not say which cells it filled: the other machines need the whole file again."));
+            };
+            let Some(area) = RangeRef::parse(text) else {
+                return Emission::Unsupported(format!("`{id}` does not say which cells it filled: the other machines need the whole file again."));
+            };
+            if area.count() > MAX_CARRIED_CELLS {
+                return Emission::Unsupported(format!(
+                    "`{id}` writes {} cells, more than the collaboration carries: the other machines need the whole file again.",
+                    area.count()
+                ));
+            }
+            let Some(cells) = cells_of_changed(wb, after, sheet, area) else {
+                return Emission::Unsupported(format!(
+                    "`{id}` writes a cell the collaboration cannot carry (a picture, a Python cell or a format it does not know): the other machines need the whole file again."
+                ));
+            };
+            Emission::Op {
+                id: "range.writeCells".into(),
+                params: json!({"sheet": name, "range": area.a1(), "cells": cells}),
+                sheet: name,
+            }
         }
         // A fill of a direction (Fill Down, Fill Right, Fill Up, Fill Left): the area it filled,
         // with the line it comes from.

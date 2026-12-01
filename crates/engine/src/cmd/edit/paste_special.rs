@@ -459,7 +459,13 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
     if cut_move {
         s.clipboard = None;
     }
-    Ok(json!({"pasted": s.doc()?.selection.a1()}))
+    let mut outcome = json!({"pasted": s.doc()?.selection.a1()});
+    // A cut empties the place the cells came from: the other machine has to empty it too, and
+    // it is told which place and on which sheet.
+    if cut_move {
+        outcome["cleared"] = json!({"range": src.a1(), "sheet": src_sheet_name});
+    }
+    Ok(outcome)
 }
 
 /// Most cells one Paste Link writes (it writes a formula into every cell of the copied area,

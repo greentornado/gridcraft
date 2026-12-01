@@ -635,11 +635,11 @@ pub struct Session {
     /// The state of the collaboration: the changes this session is waiting for, and the workbook
     /// the other machines last confirmed (see [`op_rebase`]).
     rebase: Option<Rebase>,
-    /// The change the action in progress made, waiting to be sent when the outermost command
-    /// finishes: one action sends one op.
-    pending_op: Option<PendingOp>,
-    /// How many changes the action in progress made. More than one means the op alone cannot
-    /// tell the other machines everything that happened.
+    /// The changes the action in progress made, waiting to be sent when the outermost command
+    /// finishes: one action sends its changes, in the order it made them.
+    pending_ops: Vec<PendingOp>,
+    /// How many changes the action in progress made. More than the ops it sends means the ops
+    /// alone cannot tell the other machines everything that happened.
     pending_changes: u32,
     /// The warning the action in progress owes the other machines, waiting to be sent with it.
     pending_warning: Option<OpWarning>,
@@ -843,11 +843,17 @@ impl Session {
 
     /// Records the change a command made, waiting to be sent when the outermost command
     /// finishes.
-    fn record_op(&mut self, id: &str, uid: u64, wb: &Arc<Workbook>, selection: &Selection, params: &Json, result: &Json) {
-        match op::emission(wb, selection, id, params, result) {
+    fn record_op(&mut self, id: &str, uid: u64, change: &op::Change<'_>, params: &Json, result: &Json) {
+        match op::emission(change, id, params, result) {
             op::Emission::Op { id, params, sheet } => {
-                self.pending_op = Some(PendingOp { id, params, sheet, doc: Some(uid), base: wb.clone() });
+                self.pending_ops.push(PendingOp { id, params, sheet, doc: Some(uid), base: change.before.clone() });
                 self.pending_changes = self.pending_changes.saturating_add(1);
+            }
+            op::Emission::Ops(ops) => {
+                self.pending_changes = self.pending_changes.saturating_add(ops.len() as u32);
+                for op in ops {
+                    self.pending_ops.push(PendingOp { id: op.id, params: op.params, sheet: op.sheet, doc: Some(uid), base: change.before.clone() });
+                }
             }
             op::Emission::Unsupported(reason) => {
                 // The warning waits for the outermost command: a command run by another
@@ -868,7 +874,13 @@ impl Session {
         let Some((uid, wb, selection)) = before.as_ref() else { return };
         let (uid, wb, selection) = (*uid, wb.clone(), selection.clone());
         let outcome = result.as_ref().ok();
-        self.record_op(id, uid, &wb, &selection, &cmd::journal_params(params), outcome.unwrap_or(&Json::Null));
+        // The workbook and the selection as they are after the command ran: a change the other
+        // machine cannot work out for itself (a paste, a move, a flash fill) is described by the
+        // cells it left behind.
+        let after = self.docs.iter().find(|d| d.uid == uid).map(|d| (d.wb.clone(), d.selection.clone()));
+        let after = after.as_ref().map(|(wb, selection)| (wb.as_ref(), selection));
+        let change = op::Change { before: &wb, selection: &selection, after };
+        self.record_op(id, uid, &change, &cmd::journal_params(params), outcome.unwrap_or(&Json::Null));
     }
 
     /// The change waits for the server's answer: it stays in the waiting list until the server
@@ -897,27 +909,36 @@ impl Session {
         }
     }
 
-    /// Sends what the action that just finished owes the other machines: the op for the
-    /// change it made, or the warning that it made a change they cannot follow.
+    /// Sends what the action that just finished owes the other machines: the ops for the changes
+    /// it made, or the warning that it made a change they cannot follow.
     fn send_pending(&mut self, id: &str, ok: bool) {
-        let op = self.pending_op.take();
+        let ops = std::mem::take(&mut self.pending_ops);
+        let carried = ops.len() as u32;
         let changes = std::mem::replace(&mut self.pending_changes, 0);
         let warning = self.pending_warning.take();
         // A command that failed changed nothing the other machines need.
         if !ok {
             return;
         }
-        if changes > 1
+        if changes > carried
             && let Some(sink) = self.op_warning_sink.as_ref()
         {
-            // The action made more than one change: the op carries one of them, and the other
-            // machines need the whole file to follow the rest.
+            // The action made more changes than the ops carry: the ops tell the other machines
+            // part of it, and the whole file is needed to follow the rest.
             sink(OpWarning {
                 id: id.to_string(),
                 reason: format!("`{id}` made {changes} changes at once: the other machines need the whole file again."),
             });
         }
-        if let Some(op) = op {
+        if ops.is_empty() {
+            if let Some(warning) = warning
+                && let Some(sink) = self.op_warning_sink.as_ref()
+            {
+                sink(warning);
+            }
+            return;
+        }
+        for op in ops {
             self.op_seq = self.op_seq.saturating_add(1);
             let record = OpRecord { seq: self.op_seq, id: op.id, params: op.params, sheet: op.sheet, doc: op.doc };
             let base = op.base;
@@ -929,10 +950,6 @@ impl Session {
                 // The change is on its way: it waits for the server's answer.
                 self.wait_for_answer(record, base);
             }
-        } else if let Some(warning) = warning
-            && let Some(sink) = self.op_warning_sink.as_ref()
-        {
-            sink(warning);
         }
     }
 
@@ -1023,7 +1040,7 @@ impl Session {
         self.marks.extend(marked);
         // A new action starts with nothing owed to the other machines.
         if self.depth == 0 {
-            self.pending_op = None;
+            self.pending_ops.clear();
             self.pending_changes = 0;
             self.pending_warning = None;
         }

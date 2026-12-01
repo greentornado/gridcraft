@@ -178,7 +178,7 @@ fn a_refused_fill_sends_no_op() {
 }
 
 #[test]
-fn flash_fill_is_not_carried() {
+fn a_flash_fill_is_carried_as_the_cells_it_filled() {
     let mut s = s();
     let rows = json!([["John Smith", "Smith"], ["Ada Lovelace", "Lovelace"], ["Alan Turing", null]]);
     s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
@@ -186,10 +186,11 @@ fn flash_fill_is_not_carried() {
     let (ops, warnings) = recorder(&mut s);
     let r = s.execute("edit.flashFill", json!({})).unwrap();
     assert_eq!(r["filled"], json!(1), "the pattern was found");
-    assert!(ops_of(&ops).is_empty(), "the pattern is read from the data beside the selection");
-    let warnings = warnings_of(&warnings);
-    assert_eq!(warnings.len(), 1, "the other machines are told");
-    assert_eq!(warnings[0].id, "edit.flashFill");
+    let ops = ops_of(&ops);
+    assert_eq!(ops.len(), 1, "the cells the fill put values in are sent");
+    assert_eq!(ops[0].id, "range.writeCells", "the pattern is not sent, the cells it filled are");
+    assert_eq!(ops[0].params["range"], json!("B3"));
+    assert!(warnings_of(&warnings).is_empty(), "a fill the other machine can make is not a warning");
 }
 
 #[test]

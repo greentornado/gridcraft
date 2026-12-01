@@ -800,10 +800,14 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
 /// above it with values) from the column(s) to the left, and fills the remaining rows.
 /// Supported transformations: a token (word) of the source by index, concatenations of tokens
 /// with literal separators, upper/lower/proper case, and fixed-position substrings.
-pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
-    let Some(sh) = cx.wb.sheet(sheet) else { return Ok(0) };
+/// Fills the column of `at` with the pattern the column beside it shows, as Flash Fill does.
+///
+/// Returns the cells it wrote, in the order it wrote them: the other machine has no pattern to
+/// guess, so it is told which cells the fill put values in.
+pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<Vec<CellRef>> {
+    let Some(sh) = cx.wb.sheet(sheet) else { return Ok(Vec::new()) };
     if at.col == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let src_col = at.col - 1;
     // Rows of the data region in the source column.
@@ -828,26 +832,24 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
         }
     }
     if examples.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let Some(program) = learn(&examples) else { return Ok(0) };
-    let mut n = 0;
+    let Some(program) = learn(&examples) else { return Ok(Vec::new()) };
     let style = sh.style_id(CellRef::new(top, at.col));
     let mut writes = Vec::new();
     for (r, src) in todo {
         if let Some(out) = program.apply(&src) {
             writes.push((CellRef::new(r, at.col), out));
-            n += 1;
         }
     }
     let sh = cx.sheet_mut(sheet)?;
     for (c, out) in &writes {
         sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, py: None });
     }
-    for (c, _) in writes {
-        cx.touch(sheet, c);
+    for (c, _) in &writes {
+        cx.touch(sheet, *c);
     }
-    Ok(n)
+    Ok(writes.into_iter().map(|(c, _)| c).collect())
 }
 
 #[derive(Clone, Debug, PartialEq)]
