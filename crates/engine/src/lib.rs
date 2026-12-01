@@ -940,6 +940,20 @@ impl Session {
     /// changes that were waiting in the first one.
     fn wait_for_answer(&mut self, op: OpRecord, base: Arc<Workbook>) {
         let doc = op.doc.unwrap_or_default();
+        // The session cannot keep every change and move it onto the new workbook: the whole
+        // file is needed again, and the changes that are waiting stop growing.
+        let full = self.rebases.get(&doc).is_some_and(|rebase| rebase.pending.len() >= op_rebase::MAX_PENDING);
+        if full {
+            self.mark_resync("too_many_pending");
+            self.warn_op(
+                "collab.pending",
+                format!(
+                    "the session cannot wait for more than {} changes (`resync_needed`): the other machines need the whole file again.",
+                    op_rebase::MAX_PENDING
+                ),
+            );
+            return;
+        }
         let rebase = self.rebases.entry(doc).or_insert_with(|| Rebase {
             doc,
             confirmed: base.clone(),

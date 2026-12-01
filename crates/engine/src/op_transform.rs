@@ -26,6 +26,15 @@ use crate::op::OpRecord;
 /// the formula reads.
 pub const FORMULA_CONFLICT: &str = "formula_conflict";
 
+/// The most lines one change may name when it is moved onto another machine's grid.
+///
+/// A change that names more cannot be moved: the list of lines would be bigger than the change
+/// it describes, and moving it would cost more than the change is worth.
+const MAX_TRANSFORM_LINES: u32 = 100_000;
+
+/// The most cells one moved block may hold: the same bound the collaboration carries.
+const MAX_TRANSFORM_CELLS: u64 = 100_000;
+
 /// What a pending change becomes once the change another machine made is known.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Transformed {
@@ -370,9 +379,20 @@ fn shift_delete(pending: &OpRecord, key: &str, axis: Axis, change: &LineChange) 
             let Some(&(start, _)) = bands.first() else {
                 return Transformed::Drop { reason: format!("the change does not say which {key} it works on") };
             };
+            // A change that names more lines than a list may hold cannot be moved: the list
+            // would be bigger than the change it describes.
+            if count > MAX_TRANSFORM_LINES {
+                return Transformed::Drop { reason: "the change names too many lines".into() };
+            }
             (start..start.saturating_add(count)).collect()
         }
-        None => bands.iter().flat_map(|&(a, b)| a..=b).collect(),
+        None => {
+            let lines: u64 = bands.iter().map(|&(a, b)| (b.saturating_sub(a).saturating_add(1)) as u64).sum();
+            if lines > MAX_TRANSFORM_LINES as u64 {
+                return Transformed::Drop { reason: "the change names too many lines".into() };
+            }
+            bands.iter().flat_map(|&(a, b)| a..=b).collect()
+        }
     };
     let survivors: Vec<u32> = wanted.iter().filter_map(|&line| change.moved_line(line)).collect();
     if survivors.is_empty() {
@@ -405,6 +425,11 @@ fn shift_write_cells(pending: &OpRecord, axis: Axis, change: &LineChange) -> Tra
     let Some(area) = RangeRef::parse(body) else {
         return Transformed::Drop { reason: format!("`{text}` is not a range of cells") };
     };
+    // The block is written cell by cell: a block that holds more cells than the collaboration
+    // carries cannot be moved onto another grid.
+    if area.count() > MAX_TRANSFORM_CELLS {
+        return Transformed::Drop { reason: "the change writes too many cells".into() };
+    }
     let Some(grid) = pending.params.get("cells").and_then(Json::as_array) else {
         return Transformed::Drop { reason: "the change does not say which cells it writes".into() };
     };

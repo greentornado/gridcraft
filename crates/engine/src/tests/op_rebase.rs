@@ -277,7 +277,8 @@ fn a_change_that_cannot_be_applied_leaves_the_workbook_alone_when_other_machines
 }
 
 #[test]
-fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {    let server = Server::new();
+fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {
+    let server = Server::new();
     let mut a = Machine::new(0, &server.queue);
     for row in 1..=(crate::op_rebase::MAX_PENDING + 1) {
         a.change("cell.set", json!({"cell": format!("A{row}"), "input": "x"}));
@@ -285,6 +286,15 @@ fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {    let 
     let warnings = a.warnings();
     assert!(!warnings.is_empty(), "the host is told that the session cannot wait for more");
     assert!(warnings[0].reason.contains("resync_needed"), "the reason says why: {}", warnings[0].reason);
+    drop(warnings);
+    assert!(a.session.needs_resync(), "the session cannot follow the other machines any more");
+    assert_eq!(a.session.resync_reason(), Some("too_many_pending"), "the reason says why");
+    let status = a.session.execute("collab.status", json!({})).unwrap();
+    assert_eq!(
+        status["pending"],
+        json!(crate::op_rebase::MAX_PENDING),
+        "the changes that are waiting stop growing"
+    );
 }
 
 #[test]

@@ -475,3 +475,33 @@ fn a_formula_that_reads_the_sheet_that_was_renamed_is_dropped() {
     let reason = dropped(transform_op(&pending, &remote));
     assert_eq!(reason, "formula_conflict", "the sheet the formula reads has another name now");
 }
+
+#[test]
+fn a_change_that_names_too_many_lines_is_dropped() {
+    // A change that names more lines than a list may hold cannot be moved: the list would be
+    // bigger than the change it describes.
+    let pending = OpRecord {
+        seq: 1,
+        id: "home.deleteRows".into(),
+        params: json!({"rows": "1:1", "count": 200_000, "sheet": "Sheet1"}),
+        sheet: "Sheet1".into(),
+        doc: None,
+    };
+    let remote = an_op("home.insertRows", json!({"rows": "1:1", "count": 1}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert!(reason.contains("too many"), "the reason says why: {reason}");
+}
+
+#[test]
+fn a_change_that_names_too_many_lines_to_delete_is_dropped() {
+    let pending = OpRecord {
+        seq: 1,
+        id: "home.deleteRows".into(),
+        params: json!({"rows": "1:200000", "sheet": "Sheet1"}),
+        sheet: "Sheet1".into(),
+        doc: None,
+    };
+    let remote = an_op("home.insertRows", json!({"rows": "1:1", "count": 1}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert!(reason.contains("too many"), "the reason says why: {reason}");
+}
