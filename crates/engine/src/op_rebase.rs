@@ -282,6 +282,47 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a change the server numbered may land.
+    ///
+    /// The server numbers the changes it sends: a change whose number is one this session has
+    /// already seen is one the server sent twice, and a change whose number skips one is a
+    /// change this session missed.
+    ///
+    /// `Ok(true)` means the change is new. `Ok(false)` means the server sent it again: it is
+    /// left alone, and the workbook is not touched. `Err` means the server skipped a change:
+    /// the whole file is needed again.
+    pub fn collab_accepts(&mut self, id: &str, server_seq: Option<u64>) -> Result<bool> {
+        let Some(seq) = server_seq else { return Ok(true) };
+        let Some(last) = self.last_server_seq() else { return Ok(true) };
+        // The server sent this change again: it is already here.
+        if seq <= last {
+            return Ok(false);
+        }
+        // The server skipped a change: this session missed it, and the workbook it has is not
+        // the one the other machines have.
+        if seq > last.saturating_add(1) {
+            self.mark_resync("gap");
+            self.warn_op(
+                id,
+                format!("the change {seq} skips the change {last}: the whole file is needed again (`resync_needed`)."),
+            );
+            return Err(resync_needed());
+        }
+        Ok(true)
+    }
+
+    /// The number the server gave the last change it sent for the workbook on the screen.
+    pub fn last_server_seq(&self) -> Option<u64> {
+        self.active().and_then(|d| self.rebases.get(&d.uid)).and_then(|rebase| rebase.last_server_seq)
+    }
+
+    /// Remembers the number the server gave the change that has just landed.
+    pub fn collab_note_server_seq(&mut self, server_seq: Option<u64>) {
+        let Some(seq) = server_seq else { return };
+        let Some(uid) = self.active().map(|d| d.uid) else { return };
+        self.rebase_of(uid).last_server_seq = Some(seq);
+    }
+
     /// The host has sent the whole file again: the session can follow the other machines again.
     ///
     /// The host sends the file after it has loaded the latest one, so the workbook on the

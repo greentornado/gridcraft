@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Change From Another Machine",
             [],
             None,
-            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string} → {applied: true, id, origin}",
+            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string, serverSeq?: u64} → {applied: true, id, origin} (or {duplicate: true} when the server sent it again)",
             always,
             apply
         ),
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Receive Change From Another Machine",
             [],
             None,
-            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string} → {applied: true, id, rebased: number, dropped: number}",
+            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string, serverSeq?: u64} → {applied: true, id, rebased: number, dropped: number} (or {duplicate: true} when the server sent it again)",
             always,
             receive
         ),
@@ -140,6 +140,11 @@ fn apply(s: &mut Session, p: &Json) -> Result<Json> {
     let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.apply", "missing `op`"))?;
     let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.apply", "missing `op.id`"))?;
     let record = op_record(op, "collab.apply")?;
+    let seq = server_seq(p);
+    // The server numbers the changes it sends: one this session already has is left alone.
+    if !s.collab_accepts("collab.apply", seq)? {
+        return Ok(json!({ "duplicate": true, "id": id }));
+    }
     let doc = s.active().map(|d| d.uid);
     let outcome = apply_change(s, &record);
     // The steps this session kept are of a workbook the change has just left behind: restoring
@@ -152,6 +157,7 @@ fn apply(s: &mut Session, p: &Json) -> Result<Json> {
         d.redo.clear();
     }
     outcome?;
+    s.collab_note_server_seq(seq);
     Ok(json!({ "applied": true, "id": id, "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default() }))
 }
 
@@ -165,7 +171,14 @@ fn receive(s: &mut Session, p: &Json) -> Result<Json> {
     let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.receive", "missing `op`"))?;
     let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.receive", "missing `op.id`"))?;
     let record = op_record(op, "collab.receive")?;
+    let seq = server_seq(p);
+    // The server numbers the changes it sends: one this session already has is left alone, so
+    // a row that comes in twice comes in once.
+    if !s.collab_accepts("collab.receive", seq)? {
+        return Ok(json!({ "duplicate": true, "id": id }));
+    }
     let outcome = s.collab_receive(record)?;
+    s.collab_note_server_seq(seq);
     Ok(json!({
         "applied": true,
         "id": id,
@@ -173,6 +186,15 @@ fn receive(s: &mut Session, p: &Json) -> Result<Json> {
         "dropped": outcome.dropped,
         "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default(),
     }))
+}
+
+/// The number the server gave the change, when the host sends one.
+///
+/// The host numbers the changes it sends: a change whose number is one this session already has
+/// is one the server sent twice, and a change whose number skips one is a change this session
+/// missed.
+fn server_seq(p: &Json) -> Option<u64> {
+    p.get("serverSeq").and_then(Json::as_u64)
 }
 
 /// The server confirmed one of the changes this session made.

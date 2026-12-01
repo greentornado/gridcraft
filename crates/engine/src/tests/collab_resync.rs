@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use super::s;
 use crate::{OpRecord, OpSink, OpWarning, OpWarningSink, Session};
@@ -119,6 +119,87 @@ fn a_session_that_collaborates_with_nobody_never_needs_the_whole_file_again() {
     let status = s.execute("collab.status", json!({})).unwrap();
     assert_eq!(status["needsResync"], json!(false));
     assert_eq!(status["pending"], json!(0));
+}
+
+/// The op another machine sent: a row put in at the second row.
+fn insert_row() -> Json {
+    json!({"id": "home.insertRows", "params": {"rows": "2:2", "count": 1, "sheet": "Sheet1"}, "sheet": "Sheet1"})
+}
+
+/// The value in a cell of the workbook on the screen.
+fn value(s: &mut Session, at: &str) -> String {
+    s.execute("cell.get", json!({"cell": at})).unwrap()["value"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_change_the_server_sent_again_is_left_alone() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    // The number the server gave the last change it sent, right after this session joined.
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "input": "below"})).unwrap();
+    // The change lands.
+    let out = s.execute("collab.apply", json!({"op": insert_row(), "serverSeq": 6})).unwrap();
+    assert_eq!(out["applied"], json!(true), "the change lands");
+    assert_eq!(value(&mut s, "A4"), "below", "the row that came in pushed the cell down");
+    let before = s.doc().unwrap().wb.clone();
+    // The server sends it again.
+    let out = s.execute("collab.apply", json!({"op": insert_row(), "serverSeq": 6})).unwrap();
+    assert_eq!(out["duplicate"], json!(true), "the server sent it again");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the row is not put in twice");
+    // A change older than the one this session has is one it already has too.
+    let out = s.execute("collab.apply", json!({"op": insert_row(), "serverSeq": 5})).unwrap();
+    assert_eq!(out["duplicate"], json!(true), "the server sent it again");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the row is not put in twice");
+}
+
+#[test]
+fn a_change_the_server_sent_again_is_not_taken_a_second_time() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    let out = s.execute("collab.receive", json!({"op": insert_row(), "serverSeq": 6})).unwrap();
+    assert_eq!(out["applied"], json!(true), "the change lands");
+    let before = s.doc().unwrap().wb.clone();
+    let out = s.execute("collab.receive", json!({"op": insert_row(), "serverSeq": 6})).unwrap();
+    assert_eq!(out["duplicate"], json!(true), "the server sent it again");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the workbook is the one it was");
+}
+
+#[test]
+fn a_change_that_skips_one_asks_for_the_whole_file_again() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let err = s.execute("collab.receive", json!({"op": insert_row(), "serverSeq": 7})).unwrap_err();
+    assert!(err.to_string().contains("resync_needed"), "the error says what is needed: {err}");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the workbook is the one it was");
+    assert!(s.needs_resync(), "the session cannot follow the other machines any more");
+    assert_eq!(s.resync_reason(), Some("gap"), "the reason says why");
+}
+
+#[test]
+fn the_changes_the_server_sends_in_order_land_one_by_one() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    let out = s.execute("collab.receive", json!({"op": insert_row(), "serverSeq": 6})).unwrap();
+    assert_eq!(out["applied"], json!(true), "the change lands");
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(6), "the number the server gave is remembered");
+    assert_eq!(status["needsResync"], json!(false), "and the session is not behind");
+}
+
+#[test]
+fn a_change_without_a_number_is_taken_as_it_was() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    // A host that does not number the changes it sends still works.
+    let out = s.execute("collab.receive", json!({"op": insert_row()})).unwrap();
+    assert_eq!(out["applied"], json!(true), "the change lands");
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert!(status["lastServerSeq"].is_null(), "there is no number to remember");
 }
 
 #[test]
