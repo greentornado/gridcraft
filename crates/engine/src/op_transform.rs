@@ -131,6 +131,7 @@ fn read_change(remote: &OpRecord, key: &str, axis: Axis, insert: bool) -> Result
 fn translate(pending: &OpRecord, axis: Axis, change: &LineChange) -> Transformed {
     match pending.id.as_str() {
         "cell.set" => shift_cell(pending, axis, change),
+        "range.writeCells" => shift_write_cells(pending, axis, change),
         "range.setValues"
         | "edit.clearAll"
         | "edit.clearFormats"
@@ -286,9 +287,123 @@ fn shift_delete(pending: &OpRecord, key: &str, axis: Axis, change: &LineChange) 
     Transformed::Keep(op)
 }
 
+/// Moves a change that writes a block of cells onto the changed grid.
+///
+/// The block moves with the lines the change touched: a row inserted above it pushes it down, a
+/// row deleted under it pulls it up. The cells of a row the change took away go with it, and a
+/// row the change put in is a row the change does not write: the cells of the block close up
+/// around it. A block whose every row the change took away cannot be applied and is dropped.
+fn shift_write_cells(pending: &OpRecord, axis: Axis, change: &LineChange) -> Transformed {
+    let Some(text) = pending.params.get("range").and_then(Json::as_str) else {
+        return Transformed::Drop { reason: "the change does not say which cells it writes on".into() };
+    };
+    let body = split_sheet(text).1;
+    let Some(area) = RangeRef::parse(body) else {
+        return Transformed::Drop { reason: format!("`{text}` is not a range of cells") };
+    };
+    let Some(grid) = pending.params.get("cells").and_then(Json::as_array) else {
+        return Transformed::Drop { reason: "the change does not say which cells it writes".into() };
+    };
+    // The rows and the columns of the block after the change: for each of them, the line of the
+    // block before it, or nothing for a line the change put in.
+    let (rows, first_row, last_row) = if axis == Axis::Rows {
+        match moved_lines(area.start.row, area.end.row, change) {
+            Some(lines) => lines,
+            None => {
+                return Transformed::Drop {
+                    reason: "the rows the change writes on were deleted by another machine".into(),
+                };
+            }
+        }
+    } else {
+        same_lines(area.start.row, area.end.row)
+    };
+    let (cols, first_col, last_col) = if axis == Axis::Cols {
+        match moved_lines(area.start.col, area.end.col, change) {
+            Some(lines) => lines,
+            None => {
+                return Transformed::Drop {
+                    reason: "the columns the change writes on were deleted by another machine".into(),
+                };
+            }
+        }
+    } else {
+        same_lines(area.start.col, area.end.col)
+    };
+    // The cells of the block after the change.
+    let mut cells: Vec<Json> = Vec::new();
+    for row in &rows {
+        let mut line = Vec::new();
+        for col in &cols {
+            let cell = match (row, col) {
+                (Some(r), Some(c)) => {
+                    let r = (*r - area.start.row) as usize;
+                    let c = (*c - area.start.col) as usize;
+                    grid.get(r)
+                        .and_then(|line| line.as_array())
+                        .and_then(|line| line.get(c))
+                        .cloned()
+                        .unwrap_or_else(|| json!({"unchanged": true}))
+                }
+                // A line the change put in: the change does not write it.
+                _ => json!({"unchanged": true}),
+            };
+            line.push(cell);
+        }
+        cells.push(Json::Array(line));
+    }
+    let area = RangeRef::new(CellRef::new(first_row, first_col), CellRef::new(last_row, last_col));
+    let mut op = pending.clone();
+    set_param(&mut op, "range", json!(area.a1()));
+    set_param(&mut op, "cells", Json::Array(cells));
+    Transformed::Keep(op)
+}
+
+/// The lines of a block after a change: for each of them, the line of the block before it (or
+/// nothing, for a line the change put in), and the lines the block covers now.
+///
+/// `None` when the change took every line of the block away.
+fn moved_lines(start: u32, end: u32, change: &LineChange) -> Option<(Vec<Option<u32>>, u32, u32)> {    match change {
+        LineChange::Insert { at, count } => {
+            let first = if start >= *at { start + count } else { start };
+            let last = if end >= *at { end + count } else { end };
+            let mut lines = Vec::new();
+            for line in first..=last {
+                if line >= *at && line < *at + count {
+                    // A line the change put in: the block does not write it.
+                    lines.push(None);
+                } else if line >= *at + count {
+                    lines.push(Some(line - count));
+                } else {
+                    lines.push(Some(line));
+                }
+            }
+            Some((lines, first, last))
+        }
+        LineChange::Delete { .. } => {
+            let mut lines = Vec::new();
+            let mut moved = Vec::new();
+            for line in start..=end {
+                // A line the change took away: the block does not write it any more.
+                if let Some(where_to) = change.moved_line(line) {
+                    lines.push(Some(line));
+                    moved.push(where_to);
+                }
+            }
+            let first = *moved.first()?;
+            let last = *moved.last()?;
+            Some((lines, first, last))
+        }
+    }
+}
+
+/// The lines of a block the change did not touch.
+fn same_lines(start: u32, end: u32) -> (Vec<Option<u32>>, u32, u32) {
+    ((start..=end).map(Some).collect(), start, end)
+}
+
 /// Moves the lines a change sizes.
-fn shift_size(pending: &OpRecord, key: &str, axis: Axis, change: &LineChange) -> Transformed {
-    let Some(bands) = read_bands(pending, key, axis) else {
+fn shift_size(pending: &OpRecord, key: &str, axis: Axis, change: &LineChange) -> Transformed {    let Some(bands) = read_bands(pending, key, axis) else {
         return Transformed::Drop { reason: format!("the change does not say which {key} it works on") };
     };
     let mut moved = Vec::new();
