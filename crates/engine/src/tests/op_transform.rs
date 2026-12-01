@@ -16,7 +16,10 @@ fn recorder(s: &mut Session) -> Ops {
     let ops: Ops = Arc::new(Mutex::new(Vec::new()));
     let sink: OpSink = {
         let ops = ops.clone();
-        Box::new(move |op| ops.lock().unwrap_or_else(|e| e.into_inner()).push(op))
+        Box::new(move |op| {
+            ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+            Ok(())
+        })
     };
     s.set_op_sink(Some(sink));
     ops

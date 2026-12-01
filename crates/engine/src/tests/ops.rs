@@ -20,7 +20,10 @@ fn recorder(s: &mut Session) -> (Ops, Warnings) {
     let warnings: Warnings = Arc::new(Mutex::new(Vec::new()));
     let sink: OpSink = {
         let ops = ops.clone();
-        Box::new(move |op| ops.lock().unwrap_or_else(|e| e.into_inner()).push(op))
+        Box::new(move |op| {
+            ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+            Ok(())
+        })
     };
     let warn: OpWarningSink = {
         let warnings = warnings.clone();

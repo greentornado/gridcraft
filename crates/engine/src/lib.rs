@@ -1007,17 +1007,21 @@ impl Session {
             self.op_seq = self.op_seq.saturating_add(1);
             let record = OpRecord { seq: self.op_seq, id: op.id, params: op.params, sheet: op.sheet, doc: op.doc };
             let base = op.base;
-            let sent = self.op_sink.is_some();
-            if let Some(sink) = self.op_sink.as_ref() {
-                sink(record.clone());
+            let Some(sink) = self.op_sink.take() else { break };
+            let outcome = sink(record.clone());
+            self.op_sink = Some(sink);
+            if let Err(why) = outcome {
+                // The change did not go out: it is not waiting for an answer that will never
+                // come, and the other machines need the whole file again.
+                self.mark_resync("send_failed");
+                self.warn_op(&id, format!("the change could not be sent to the other machines: {why} (`resync_needed`)"));
+                continue;
             }
-            if sent {
-                // The change is on its way: it waits for the server's answer. A session that is
-                // already behind the other machines waits for nothing: the whole file is needed
-                // again, and the answer would be about a change the session no longer has.
-                if !self.needs_resync {
-                    self.wait_for_answer(record, base);
-                }
+            // The change is on its way: it waits for the server's answer. A session that is
+            // already behind the other machines waits for nothing: the whole file is needed
+            // again, and the answer would be about a change the session no longer has.
+            if !self.needs_resync {
+                self.wait_for_answer(record, base);
             }
         }
     }

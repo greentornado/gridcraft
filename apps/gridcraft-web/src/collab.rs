@@ -60,9 +60,12 @@ pub fn connect(session: &mut gridcraft_engine::Session, target: OpTarget) {
     let ops = target.clone();
     let sink: gridcraft_engine::OpSink = Box::new(move |op| {
         let message = op_message(&op);
-        if let Err(e) = ops.post(&message) {
+        // A message that cannot be sent is reported, never dropped silently: the page would
+        // wait for a change that never comes, and the session has to know that it is behind.
+        ops.post(&message).map_err(|e| {
             log::error!("couldn't send the op to the page: {e}");
-        }
+            e
+        })
     });
     session.set_op_sink(Some(sink));
     let warnings = target;

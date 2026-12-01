@@ -22,6 +22,7 @@ fn collaborating(s: &mut Session) -> Arc<AtomicUsize> {
         let sent = sent.clone();
         Box::new(move |_op: OpRecord| {
             sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         })
     };
     s.set_op_sink(Some(sink));

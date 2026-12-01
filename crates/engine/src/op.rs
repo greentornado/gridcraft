@@ -49,7 +49,11 @@ pub struct OpWarning {
 }
 
 /// Where a session sends the ops it makes.
-pub type OpSink = Box<dyn Fn(OpRecord) + Send + Sync>;
+///
+/// The sink says whether the op went out. A sink that cannot send it — the page that frames the
+/// app is gone — says so, and the session does not keep the op as one that waits for an answer
+/// that will never come: the whole file is needed again.
+pub type OpSink = Box<dyn Fn(OpRecord) -> std::result::Result<(), String> + Send + Sync>;
 /// Where a session sends the warnings about the changes it does not carry.
 pub type OpWarningSink = Box<dyn Fn(OpWarning) + Send + Sync>;
 

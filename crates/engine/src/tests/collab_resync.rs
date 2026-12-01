@@ -22,7 +22,10 @@ fn recorder(s: &mut Session) -> (Ops, Warnings) {
     let warnings: Warnings = Arc::new(Mutex::new(Vec::new()));
     let sink: OpSink = {
         let ops = ops.clone();
-        Box::new(move |op| ops.lock().unwrap_or_else(|e| e.into_inner()).push(op))
+        Box::new(move |op| {
+            ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+            Ok(())
+        })
     };
     let warn: OpWarningSink = {
         let warnings = warnings.clone();
@@ -200,6 +203,23 @@ fn a_change_without_a_number_is_taken_as_it_was() {
     assert_eq!(out["applied"], json!(true), "the change lands");
     let status = s.execute("collab.status", json!({})).unwrap();
     assert!(status["lastServerSeq"].is_null(), "there is no number to remember");
+}
+
+#[test]
+fn a_change_that_could_not_be_sent_needs_the_whole_file_again() {
+    let mut s = s();
+    let (_ops, warnings) = recorder(&mut s);
+    // A sink that cannot send the change: the page that frames the app is gone.
+    let sink: OpSink = Box::new(|_op| Err("the page is gone".to_string()));
+    s.set_op_sink(Some(sink));
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    assert!(s.needs_resync(), "the session cannot follow the other machines any more");
+    assert_eq!(s.resync_reason(), Some("send_failed"), "the reason says why");
+    let warnings = warnings.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!warnings.is_empty(), "the host is told");
+    assert!(warnings[0].reason.contains("resync_needed"), "the reason says why: {}", warnings[0].reason);
+    // The change that did not go out is not waiting for an answer that will never come.
+    assert_eq!(pending(&mut s), 0, "the change is not waiting for an answer");
 }
 
 #[test]

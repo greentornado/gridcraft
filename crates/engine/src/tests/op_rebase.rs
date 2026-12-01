@@ -95,6 +95,7 @@ impl Machine {
             Box::new(move |op| {
                 let seen = *seen.lock().unwrap_or_else(|e| e.into_inner());
                 queue.lock().unwrap_or_else(|e| e.into_inner()).push_back((index, seen, op));
+                Ok(())
             })
         };
         session.set_op_sink(Some(sink));
