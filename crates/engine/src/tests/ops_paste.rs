@@ -284,6 +284,17 @@ fn a_paste_that_fails_sends_no_op() {
 }
 
 #[test]
+fn a_paste_that_does_not_fit_on_the_sheet_is_refused_as_it_is_and_sends_no_op() {
+    let mut s = s();
+    numbers(&mut s);
+    s.execute("edit.copy", json!({"range": "A1:A3"})).unwrap();
+    let (ops, _) = recorder(&mut s);
+    let err = s.execute("edit.paste", json!({"at": "A1048576"}));
+    assert!(err.is_err(), "the copied cells do not fit on the sheet");
+    assert!(ops_of(&ops).is_empty(), "the paste changed nothing, so there is nothing to send");
+}
+
+#[test]
 fn a_paste_of_a_format_the_collaboration_does_not_carry_is_a_warning() {
     let mut s = s();
     s.execute("range.setValues", json!({"range": "A1", "values": [[1]]})).unwrap();
