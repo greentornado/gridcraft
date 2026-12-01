@@ -220,7 +220,14 @@ impl Session {
                     }
                 },
                 Transformed::Drop { reason } => {
-                    self.warn_op(&op.id, format!("the change that was waiting was dropped: {reason}"));
+                    let message = if reason == crate::op_transform::FORMULA_CONFLICT {
+                        // The host shows this to the person: their formula reads cells another
+                        // machine moved, so it has to be entered again.
+                        "your formula conflicts with another machine's change: enter it again (`formula_conflict`)".to_string()
+                    } else {
+                        format!("the change that was waiting was dropped: {reason}")
+                    };
+                    self.warn_op(&op.id, message);
                     outcome.dropped.push(reason);
                 }
             }

@@ -236,8 +236,7 @@ fn a_pending_delete_moves_with_the_rows_the_other_machine_deleted() {
 }
 
 #[test]
-fn a_sheet_the_other_machine_renamed_is_followed() {
-    let pending = an_op("cell.set", json!({"cell": "A1", "input": "x"}));
+fn a_sheet_the_other_machine_renamed_is_followed() {    let pending = an_op("cell.set", json!({"cell": "A1", "input": "x"}));
     let remote = an_op("sheet.rename", json!({"name": "Sales"}));
     let op = kept(transform_op(&pending, &remote));
     assert_eq!(op.sheet, "Sales", "the sheet has another name now");
@@ -423,4 +422,56 @@ fn every_pair_of_changes_finds_its_way() {
             }
         }
     }
+}
+
+#[test]
+fn a_formula_that_reads_the_sheet_another_machine_changed_is_dropped() {
+    // The formula is on Sheet2 and reads Sheet1, and the other machine changed Sheet1.
+    let pending = op_on("Sheet2", "cell.set", json!({"cell": "A1", "input": "=Sheet1!A5"}));
+    let remote = an_op("home.insertRows", json!({"rows": "2:2", "count": 1, "sheet": "Sheet1"}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert_eq!(reason, "formula_conflict", "the formula reads cells that moved");
+}
+
+#[test]
+fn a_formula_that_reads_the_sheet_that_changed_is_dropped() {
+    let pending = an_op("cell.set", json!({"cell": "A1", "input": "=A5+1"}));
+    let remote = an_op("home.insertRows", json!({"rows": "2:2", "count": 1}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert_eq!(reason, "formula_conflict", "the formula reads cells that moved");
+}
+
+#[test]
+fn a_formula_that_reads_another_sheet_is_kept() {
+    // The formula reads Sheet2, and the other machine changed Sheet1.
+    let pending = op_on("Sheet2", "cell.set", json!({"cell": "A1", "input": "=Sheet2!A5"}));
+    let remote = an_op("home.insertRows", json!({"rows": "2:2", "count": 1, "sheet": "Sheet1"}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(op.params["cell"], json!("A1"), "the change is where it was");
+}
+
+#[test]
+fn a_number_is_moved_as_it_was() {
+    // A change without a formula is moved as it was before.
+    let pending = op_on("Sheet2", "cell.set", json!({"cell": "A1", "input": "5"}));
+    let remote = an_op("home.insertRows", json!({"rows": "2:2", "count": 1, "sheet": "Sheet1"}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(op.params["cell"], json!("A1"), "the number is where it was");
+}
+
+#[test]
+fn a_paste_that_carries_a_formula_is_dropped_when_the_sheet_changed() {
+    // A paste is carried by the cells it leaves behind, formulas included.
+    let pending = op_on("Sheet2", "edit.paste", json!({"at": "A1", "text": "=Sheet1!A5"}));
+    let remote = an_op("home.insertRows", json!({"rows": "2:2", "count": 1, "sheet": "Sheet1"}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert_eq!(reason, "formula_conflict", "the formula reads cells that moved");
+}
+
+#[test]
+fn a_formula_that_reads_the_sheet_that_was_renamed_is_dropped() {
+    let pending = an_op("cell.set", json!({"cell": "A1", "input": "=Sheet1!A5"}));
+    let remote = an_op("sheet.rename", json!({"name": "Sales"}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert_eq!(reason, "formula_conflict", "the sheet the formula reads has another name now");
 }

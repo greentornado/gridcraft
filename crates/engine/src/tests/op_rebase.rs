@@ -277,8 +277,7 @@ fn a_change_that_cannot_be_applied_leaves_the_workbook_alone_when_other_machines
 }
 
 #[test]
-fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {
-    let server = Server::new();
+fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {    let server = Server::new();
     let mut a = Machine::new(0, &server.queue);
     for row in 1..=(crate::op_rebase::MAX_PENDING + 1) {
         a.change("cell.set", json!({"cell": format!("A{row}"), "input": "x"}));
@@ -286,4 +285,25 @@ fn more_changes_than_the_session_may_wait_for_ask_for_the_whole_file() {
     let warnings = a.warnings();
     assert!(!warnings.is_empty(), "the host is told that the session cannot wait for more");
     assert!(warnings[0].reason.contains("resync_needed"), "the reason says why: {}", warnings[0].reason);
+}
+
+#[test]
+fn a_formula_that_conflicts_with_another_machine_change_is_dropped_with_a_warning() {
+    let server = Server::new();
+    let mut a = Machine::new(0, &server.queue);
+    // A second sheet, and a formula on it that reads the first sheet.
+    a.session.execute("home.insertSheet", json!({"name": "Sheet2"})).unwrap();
+    a.session.execute("sheet.activate", json!({"sheet": 1})).unwrap();
+    a.change("cell.set", json!({"cell": "A1", "input": "=Sheet1!A5"}));
+    // Another machine puts a row in on the first sheet: the formula reads cells that moved.
+    let out = a
+        .session
+        .execute("collab.receive", json!({"op": {"id": "home.insertRows", "params": {"rows": "1:1", "count": 1, "sheet": "Sheet1"}, "sheet": "Sheet1"}}))
+        .unwrap();
+    assert!(!out["dropped"].as_array().unwrap().is_empty(), "the change was dropped");
+    let warnings = a.warnings();
+    assert!(
+        warnings.iter().any(|w| w.reason.contains("formula_conflict")),
+        "the person is told their formula conflicts: {warnings:?}"
+    );
 }

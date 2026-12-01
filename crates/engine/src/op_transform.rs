@@ -16,10 +16,15 @@
 //! becomes. It touches no workbook, so the same answer comes out on every machine.
 
 use gridcraft_core::{CellRef, RangeRef, col_to_letters, letters_to_col, split_areas, split_sheet};
+use gridcraft_formula::SheetSel;
 use serde_json::{Value as Json, json};
 
 use crate::cmd::u32_param;
 use crate::op::OpRecord;
+
+/// The reason a change that carries a formula is dropped when another machine changed the cells
+/// the formula reads.
+pub const FORMULA_CONFLICT: &str = "formula_conflict";
 
 /// What a pending change becomes once the change another machine made is known.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +60,12 @@ pub fn transform_op(pending: &OpRecord, remote: &OpRecord) -> Transformed {
     if !pending.params.is_object() {
         return Transformed::Drop { reason: "the change's parameters cannot be read".into() };
     }
+    // A change that carries a formula cannot be moved onto a grid another machine changed: the
+    // formula reads cells that moved, and the workbook it was written against is not the one it
+    // will be sent on. The change is dropped, and the host tells the person to enter it again.
+    if formula_conflict(pending, remote) {
+        return Transformed::Drop { reason: FORMULA_CONFLICT.into() };
+    }
     match remote.id.as_str() {
         "home.insertRows" => lines_change(pending, remote, Axis::Rows, "rows", true),
         "home.insertColumns" => lines_change(pending, remote, Axis::Cols, "cols", true),
@@ -64,6 +75,99 @@ pub fn transform_op(pending: &OpRecord, remote: &OpRecord) -> Transformed {
         "home.deleteSheet" => delete_sheet_change(pending, remote),
         _ => Transformed::Keep(pending.clone()),
     }
+}
+
+/// What another machine's change did to the shape of the workbook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shape {
+    /// Lines put in or taken away on a sheet: the cells of that sheet moved.
+    Moved { sheet: String },
+    /// A sheet taken away: the cells of that sheet are gone.
+    Deleted { sheet: String },
+    /// A sheet given another name: the cells stayed, but the name did not.
+    Renamed { sheet: String },
+}
+
+impl Shape {
+    /// The sheet the change is about.
+    fn sheet(&self) -> &str {
+        match self {
+            Shape::Moved { sheet } | Shape::Deleted { sheet } | Shape::Renamed { sheet } => sheet,
+        }
+    }
+}
+
+/// The shape another machine's change gave the workbook, when it gave it one.
+///
+/// A change that only writes cells says nothing about the shape: the cells a formula reads are
+/// where they were.
+fn shape_of(remote: &OpRecord) -> Option<Shape> {
+    let sheet = || sheet_of(remote).map(|sheet| sheet.to_string());
+    match remote.id.as_str() {
+        "home.insertRows" | "home.deleteRows" | "home.insertColumns" | "home.deleteColumns" => {
+            sheet().map(|sheet| Shape::Moved { sheet })
+        }
+        "home.deleteSheet" => sheet().map(|sheet| Shape::Deleted { sheet }),
+        "sheet.rename" => sheet().map(|sheet| Shape::Renamed { sheet }),
+        _ => None,
+    }
+}
+
+/// Whether another machine's change moved the cells a formula reads.
+fn formula_conflict(pending: &OpRecord, remote: &OpRecord) -> bool {
+    let Some(shape) = shape_of(remote) else { return false };
+    let own = sheet_of(pending).unwrap_or_default().to_string();
+    formulas_of(pending).iter().any(|formula| reads_changed_sheet(formula, &shape, &own))
+}
+
+/// The formulas a change carries.
+///
+/// A cell that is entered carries its formula in `input`, and a block of cells that is written
+/// carries it in the `input` of each cell: a paste, a move and a flash fill are carried that
+/// way.
+fn formulas_of(op: &OpRecord) -> Vec<&str> {
+    let mut formulas = Vec::new();
+    if let Some(input) = op.params.get("input").and_then(Json::as_str)
+        && gridcraft_core::parse::starts_formula(input)
+    {
+        formulas.push(input);
+    }
+    if let Some(cells) = op.params.get("cells").and_then(Json::as_array) {
+        for row in cells {
+            for cell in row.as_array().into_iter().flatten() {
+                if let Some(input) = cell.get("input").and_then(Json::as_str)
+                    && gridcraft_core::parse::starts_formula(input)
+                {
+                    formulas.push(input);
+                }
+            }
+        }
+    }
+    formulas
+}
+
+/// Whether a formula reads the cells another machine's change moved.
+///
+/// A formula names the sheet it reads with `Sheet!`. A formula that names no sheet reads the
+/// sheet it is on. A sheet that was given another name kept its cells, so a formula that reads
+/// its own sheet still reads them.
+fn reads_changed_sheet(formula: &str, shape: &Shape, own: &str) -> bool {
+    let Ok(expr) = gridcraft_formula::parse(formula) else { return false };
+    expr.references().iter().any(|reference| match &reference.sheet {
+        // The formula names the sheet it reads: a sheet that moved, went away or was renamed is
+        // a sheet the formula no longer reads.
+        SheetSel::Named(name) => same_sheet(name, shape.sheet()),
+        // A span of sheets: the sheets in between are not known here, so the formula is taken to
+        // read the sheet that changed.
+        SheetSel::Span(..) => true,
+        // The formula names no sheet: it reads the sheet the change is on.
+        SheetSel::Current => !matches!(shape, Shape::Renamed { .. }) && same_sheet(own, shape.sheet()),
+    })
+}
+
+/// Whether two names name the same sheet.
+fn same_sheet(a: &str, b: &str) -> bool {
+    gridcraft_formula::same_name(a, b)
 }
 
 /// Moves the pending change when the other machine's change put lines in or took them away.
