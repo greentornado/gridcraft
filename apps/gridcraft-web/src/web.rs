@@ -52,6 +52,14 @@ pub fn start() {
                     gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let inbox: Inbox = Inbox::default();
                     let mut session = Session::new();
+                    // `?host=parent`: the page that frames GridCraft hears about the changes
+                    // this session makes, so it can pass them to the other machines it
+                    // serves. Without it the session keeps its changes to itself.
+                    if let Some(bridge) = &app_bridge
+                        && let Some(target) = bridge.op_target()
+                    {
+                        crate::collab::connect(&mut session, target);
+                    }
                     // In host mode the host sends the workbook to edit; no sample meanwhile.
                     let q = if app_bridge.is_some() { String::new() } else { query() };
                     if let Some(name) = q.split(['?', '&']).find_map(|kv| kv.strip_prefix("sample=")) {

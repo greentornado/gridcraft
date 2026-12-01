@@ -18,6 +18,10 @@
 //!   `saveAs` remains `false`; it does not distinguish Save from Save As here.
 //! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
 //!   app couldn't start.
+//! - `gridcraft:op` (to the host): `{ op }`, one change this app made, with the command and
+//!   the range and the sheet it worked on, so the host can pass it on to the other machines it
+//!   serves. `gridcraft:unsupported` names a change the collaboration cannot carry: the host
+//!   has to send the whole file again.
 //!
 //! In both host modes the page starts with an empty workbook instead of a sample, saves and PDF
 //! exports are handed to the page rather than downloaded, and `?author=` names the user for new
@@ -88,6 +92,16 @@ impl Bridge {
         let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
         if !author.is_empty() {
             app.session.prefs.user_name = author;
+        }
+    }
+
+    /// The parent page the changes this session makes go to, when a parent page frames this
+    /// one (`?host=parent`). A page that runs GridCraft in its own document
+    /// (`data-host="page"`) has no parent to send them to.
+    pub fn op_target(&self) -> Option<crate::collab::OpTarget> {
+        match &*self.save_target {
+            SaveTarget::Parent { parent, origin } => Some(crate::collab::OpTarget::new(parent.clone(), origin.clone())),
+            SaveTarget::Page(_) => None,
         }
     }
 
