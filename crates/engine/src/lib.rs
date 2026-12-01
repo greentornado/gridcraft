@@ -71,6 +71,12 @@ pub enum EngineError {
     /// The session is read-only: the command would change the workbook.
     #[error("command `{0}`: This workbook is read-only.")]
     ReadOnly(String),
+    /// The session is collaborating: undo and redo are off while other people edit the file.
+    ///
+    /// The message is the one the interface translates; the code ([`EngineError::code`]) says
+    /// which kind of failure it is.
+    #[error("command `{0}`: Undo is off while several people edit this file")]
+    CollabUndo(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -89,6 +95,7 @@ impl EngineError {
             EngineError::Approve(_) => "approve",
             EngineError::Internal(..) => "internal",
             EngineError::ReadOnly(_) => "read_only",
+            EngineError::CollabUndo(_) => "collab_undo",
         }
     }
 }
@@ -883,6 +890,16 @@ impl Session {
         self.read_only && find_command(id).is_some_and(|spec| !cmd::allowed_in_read_only(id, spec))
     }
 
+    /// Whether the command would be refused because the session is collaborating: while other
+    /// people edit the same file, undo and redo are off.
+    ///
+    /// Undo here would take back only this machine's change and leave the other machines with
+    /// a different workbook, and the snapshot it would restore is one the other machines never
+    /// saw. So the two commands are refused while the session sends its changes elsewhere.
+    pub fn refused_by_collab_undo(&self, id: &str) -> bool {
+        self.op_sink.is_some() && matches!(id, "edit.undo" | "edit.redo")
+    }
+
     /// Runs a command by id. Undoable commands record a history step when the workbook changed,
     /// unless an undo group is open on the document (the group then makes the step).
     /// Panics inside commands are caught and reported; the workbook is restored.
@@ -893,6 +910,12 @@ impl Session {
         // here and not in one front end.
         if self.refused_by_read_only(id) {
             return Err(EngineError::ReadOnly(id.to_string()));
+        }
+        // A session that sends its changes to other machines cannot undo: its history is a
+        // snapshot of this workbook alone, so restoring one would leave the other machines
+        // with a different file.
+        if self.refused_by_collab_undo(id) {
+            return Err(EngineError::CollabUndo(id.to_string()));
         }
         if let Err(why) = (spec.enabled)(self) {
             return Err(EngineError::Disabled(id.to_string(), why));

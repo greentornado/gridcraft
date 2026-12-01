@@ -7,8 +7,15 @@
 //!
 //! [`collab.apply`] applies a change another machine made. The change arrives as an op (see
 //! [`crate::op`]): the command that ran and the parameters it ran with, made explicit by the
-//! machine that sent it. The receiver keeps its own view (its selection, the sheet it shows)
-//! and its own undo history: the change is not a step of its own.
+//! machine that sent it. The receiver keeps its own view (its selection, the sheet it shows).
+//!
+//! The change is not a step of the receiver's own history, and the steps it kept go with it:
+//! they are snapshots of a workbook that no longer exists, and restoring one would take the
+//! other machine's change back too.
+//!
+//! While the session sends its changes to another machine, undo and redo are off
+//! ([`Session::refused_by_collab_undo`]): the history is this machine's alone, so stepping
+//! through it would leave the other machines with a different workbook.
 
 use serde_json::{Value as Json, json};
 
@@ -64,6 +71,10 @@ fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
 /// The receiver keeps its own view: its selection and the sheet it shows are put back as they
 /// were, and the change is not an undo step of this session — Undo here undoes the receiver's
 /// own last change, not somebody else's.
+///
+/// The steps this session kept are snapshots of a workbook that no longer exists: the change
+/// that just landed is not in them. Restoring one would take the other machine's change back
+/// with it, so the history goes with the change.
 fn apply(s: &mut Session, p: &Json) -> Result<Json> {
     let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.apply", "missing `op`"))?;
     let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.apply", "missing `op.id`"))?;
@@ -80,6 +91,7 @@ fn apply(s: &mut Session, p: &Json) -> Result<Json> {
     }
     // The view the receiver shows: it keeps it, whatever the change does to the workbook.
     let before = s.doc().ok().map(|d| (d.selection.clone(), d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default()));
+    let doc = s.active().map(|d| d.uid);
     let outcome = s.while_applying_remote(|s| s.execute(id, params));
     if let Some((selection, sheet)) = before
         && let Some(d) = s.active_mut()
@@ -90,6 +102,15 @@ fn apply(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(i) = d.wb.sheet_index(&sheet) {
             d.wb.set_active_sheet(i);
         }
+    }
+    // The steps this session kept are of a workbook the change has just left behind: restoring
+    // one would take the other machine's change back with it. They go with the change, whether
+    // the change landed or not: a change that failed halfway leaves the same steps stale.
+    if let Some(uid) = doc
+        && let Some(d) = s.docs.iter_mut().find(|d| d.uid == uid)
+    {
+        d.undo.clear();
+        d.redo.clear();
     }
     outcome?;
     Ok(json!({ "applied": true, "id": id, "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default() }))
