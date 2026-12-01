@@ -11,13 +11,13 @@
 //! any other way is not carried: the session says so through the warning channel
 //! ([`Session::set_op_warning_sink`]), and the other machines need the whole file again.
 
-use gridcraft_core::{CellRef, col_to_letters};
+use gridcraft_core::{CellRef, RangeRef, col_to_letters};
 use gridcraft_model::Workbook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::Selection;
-use crate::cmd::{parse_lines, split_sheet, u32_param};
+use crate::cmd::{f64_param, parse_lines, split_sheet, str_param, u32_param};
 
 /// One change to the workbook, as it travels to another machine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,8 +68,10 @@ pub(crate) enum Emission {
 ///
 /// The list is the small one a first version can carry: entering and clearing cells, the font
 /// and the alignment, the number format, the size of the lines, inserting and deleting them,
-/// and the sheets themselves. Everything else either reads this machine's own state (the
-/// clipboard, the selection) or changes the workbook in a way the op cannot describe.
+/// the sheets themselves, and the fills. A fill names the cells it fills (and the cells it
+/// comes from), so the other machine fills the same ones. Everything else either reads this
+/// machine's own state (the clipboard, the selection) or changes the workbook in a way the op
+/// cannot describe.
 pub(crate) fn carried(id: &str) -> bool {
     matches!(
         id,
@@ -80,6 +82,13 @@ pub(crate) fn carried(id: &str) -> bool {
             | "edit.clearContents"
             | "edit.clearComments"
             | "edit.clearHyperlinks"
+            | "edit.fillDown"
+            | "edit.fillRight"
+            | "edit.fillUp"
+            | "edit.fillLeft"
+            | "edit.autoFill"
+            | "edit.fillSeries"
+            | "range.fill"
             | "home.bold"
             | "home.italic"
             | "home.underline"
@@ -138,9 +147,7 @@ pub(crate) fn local_only(id: &str) -> bool {
 fn unsupported_reason(id: &str) -> String {
     let what = match id {
         "edit.paste" | "edit.pasteSpecial" => "pastes what is on this machine's clipboard",
-        "edit.fillDown" | "edit.fillRight" | "edit.fillUp" | "edit.fillLeft" | "edit.autoFill" | "edit.flashFill" | "range.fill" => {
-            "fills from this machine's own cells"
-        }
+        "edit.flashFill" => "guesses the pattern from the data beside the selection",
         "range.move" | "home.insertCopiedCells" => "moves cells with this machine's clipboard",
         "file.open" | "file.new" | "file.close" => "replaces the workbook",
         _ => "changes the workbook in a way the collaboration does not carry",
@@ -243,6 +250,44 @@ fn lines_text(spans: &[(u32, u32)], rows: bool) -> String {
         .join(",")
 }
 
+/// The areas a fill worked on: the `range` parameter, else the selection's areas.
+fn fill_areas(selection: &Selection, params: &Json) -> Vec<RangeRef> {
+    match str_param(params, "range").or_else(|| str_param(params, "cell")) {
+        Some(t) => {
+            let (_, body) = split_sheet(t);
+            body.split(',').filter_map(|part| RangeRef::parse(part.trim())).collect()
+        }
+        None => selection.ranges.clone(),
+    }
+}
+
+/// The one area a fill worked on: the first of the areas it names. A fill works on one area,
+/// even when the selection holds several.
+fn fill_area(selection: &Selection, params: &Json) -> RangeRef {
+    fill_areas(selection, params).first().copied().unwrap_or_else(|| RangeRef::cell(selection.active))
+}
+
+/// The area a fill of whole rows or columns works on: the sheet's content, cut to the rows or
+/// the columns the fill names. `None` when the sheet holds nothing there.
+fn fill_area_of_sheet(wb: &Workbook, sheet: usize, area: RangeRef) -> Option<RangeRef> {
+    if !(area.is_full_cols() || area.is_full_rows()) {
+        return Some(area);
+    }
+    wb.sheet(sheet).and_then(|sh| sh.used_range()).and_then(|used| area.intersection(&used))
+}
+
+/// Whether the rows of `area` an applied filter hides are among them: a fill leaves those rows
+/// as they are. Rows hidden by hand are not among them: a fill fills them like the rest.
+fn hides_filtered_rows(sh: &gridcraft_model::Sheet, area: RangeRef) -> bool {
+    let spans = sh.filter_row_spans();
+    if spans.is_empty() {
+        return false;
+    }
+    sh.rows
+        .range(area.start.row..=area.end.row)
+        .any(|(row, info)| info.hidden && spans.iter().any(|&(first, last)| *row >= first && *row <= last))
+}
+
 /// The parameters of a command, with `sets` written into them.
 pub(crate) fn with(params: &Json, sets: &[(&str, Json)]) -> Json {
     let mut map = match params {
@@ -284,6 +329,102 @@ pub(crate) fn emission(wb: &Workbook, selection: &Selection, id: &str, params: &
         // Writing a block of cells: the block it started at.
         "range.setValues" => {
             Emission::Op { id: id.into(), params: with(params, &[("range", json!(first_area(selection, params))), ("sheet", json!(name))]), sheet: name }
+        }
+        // A fill of a direction (Fill Down, Fill Right, Fill Up, Fill Left): the area it filled,
+        // with the line it comes from.
+        "edit.fillDown" | "edit.fillRight" | "edit.fillUp" | "edit.fillLeft" => {
+            // Whole rows or columns fill only where the sheet has content.
+            let Some(mut area) = fill_area_of_sheet(wb, sheet, fill_area(selection, params)) else {
+                return Emission::Silent;
+            };
+            // With one row or one column selected, the fill comes from the line above or beside
+            // it (Excel behaviour): the area says which line that is.
+            if id == "edit.fillDown" && area.height() == 1 {
+                area.start.row = area.start.row.saturating_sub(1);
+            }
+            if id == "edit.fillRight" && area.width() == 1 {
+                area.start.col = area.start.col.saturating_sub(1);
+            }
+            // The rows an applied filter hides are left as they are. The filter belongs to the
+            // workbook, but the other machine may not have the same one, and it would fill
+            // cells this machine did not.
+            if wb.sheet(sheet).is_some_and(|sh| hides_filtered_rows(sh, area)) {
+                return Emission::Unsupported(format!(
+                    "`{id}` leaves the rows the filter hides as they are, and the other machine may not have the same filter: the other machines need the whole file again."
+                ));
+            }
+            Emission::Op { id: id.into(), params: with(params, &[("range", json!(area.a1())), ("sheet", json!(name))]), sheet: name }
+        }
+        // The fill handle: the source it continues and the target it fills.
+        "edit.autoFill" => {
+            let source = match str_param(params, "source").and_then(RangeRef::parse) {
+                Some(src) => src,
+                None => fill_area(selection, params),
+            };
+            let Some(target) = str_param(params, "target").and_then(RangeRef::parse) else {
+                return Emission::Unsupported(format!("`{id}` does not say which cells it fills: the other machines need the whole file again."));
+            };
+            let mode = str_param(params, "mode").unwrap_or("series");
+            Emission::Op {
+                id: id.into(),
+                params: with(
+                    params,
+                    &[("source", json!(source.a1())), ("target", json!(target.a1())), ("mode", json!(mode)), ("sheet", json!(name))],
+                ),
+                sheet: name,
+            }
+        }
+        // The series: the area it fills, the way it runs, and the numbers it steps by.
+        "edit.fillSeries" => {
+            let area = fill_area(selection, params);
+            let rows = str_param(params, "direction").map(|d| d == "rows").unwrap_or(area.width() > area.height());
+            let direction = if rows { "rows" } else { "columns" };
+            let kind = str_param(params, "type").unwrap_or("linear");
+            let step = f64_param(params, "step").unwrap_or(1.0);
+            let unit = str_param(params, "dateUnit").unwrap_or("day");
+            let mut sets: Vec<(&str, Json)> = vec![
+                ("range", json!(area.a1())),
+                ("direction", json!(direction)),
+                ("type", json!(kind)),
+                ("step", json!(step)),
+                ("dateUnit", json!(unit)),
+                ("sheet", json!(name.clone())),
+            ];
+            if let Some(stop) = f64_param(params, "stop") {
+                sets.push(("stop", json!(stop)));
+            }
+            Emission::Op { id: id.into(), params: with(params, &sets), sheet: name }
+        }
+        // Filling a range with one input: the areas it fills and the input itself.
+        "range.fill" => {
+            let areas = fill_areas(selection, params);
+            let input = str_param(params, "input").unwrap_or("");
+            // The relative formulas of the input are adjusted from the cell that was active
+            // here. The cell that is active on the other machine is not the same one, so a
+            // fill with a formula is not carried: the origin is written out below, and the
+            // engine reads it from the selection until it reads it from the op.
+            if gridcraft_core::parse::starts_formula(input) {
+                return Emission::Unsupported(format!(
+                    "`{id}` adjusts its relative formulas from the cell that was active here ({}), and the cell that is active there is not the same one: the other machines need the whole file again.",
+                    selection.active.a1()
+                ));
+            }
+            // The rows an applied filter hides are left as they are: the other machine may not
+            // have the same filter, and it would fill cells this machine did not.
+            if wb.sheet(sheet).is_some_and(|sh| areas.iter().any(|area| hides_filtered_rows(sh, *area))) {
+                return Emission::Unsupported(format!(
+                    "`{id}` leaves the rows the filter hides as they are, and the other machine may not have the same filter: the other machines need the whole file again."
+                ));
+            }
+            let range = areas.iter().map(|area| area.a1()).collect::<Vec<_>>().join(",");
+            Emission::Op {
+                id: id.into(),
+                params: with(
+                    params,
+                    &[("range", json!(range)), ("input", json!(input)), ("origin", json!(selection.active.a1())), ("sheet", json!(name))],
+                ),
+                sheet: name,
+            }
         }
         // Clearing: the areas it cleared.
         "edit.clearAll" | "edit.clearFormats" | "edit.clearContents" | "edit.clearComments" | "edit.clearHyperlinks" => {
