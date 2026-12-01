@@ -2,6 +2,7 @@ use super::{
     Cell, CellRef, EngineError, Formula, Json, MAX_ROWS, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, edit, json,
     locked_cell_error, str_param, target_range, target_ranges, target_sheet,
 };
+use gridcraft_model::{Color, Fill, NumFmt, Style};
 
 // ---------------------------------------------------------------- entry
 
@@ -407,4 +408,128 @@ pub(super) fn range_fill(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Ok(Json::Null)
     })
+}
+
+// ---------------------------------------------------------------- write cells
+
+/// The most cells one `range.writeCells` writes.
+const MAX_WRITE_CELLS: u64 = 1_000_000;
+
+/// Writes a block of cells in one step: the cells as they are, with their formulas already
+/// adjusted for the cells they land in.
+///
+/// The block is written as the sender saw it, which is what makes it a change another machine
+/// can make: it has no clipboard to read and no pattern to guess. A cell states what it holds
+/// (`input` read as typed input, `value` kept as it is, `error` the error it names) and the
+/// format it wears (`style`, the workbook's own default with the attributes it names). A cell
+/// with no content is empty, `unchanged` leaves the cell as it is, and `null` clears it.
+pub(super) fn range_write_cells(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = target_sheet(s, p)?;
+    let area = target_range(s, p)?;
+    let Some(rows) = p.get("cells").and_then(Json::as_array) else {
+        return Err(bad("range.writeCells", "missing `cells` (array of rows)"));
+    };
+    if area.count() > MAX_WRITE_CELLS {
+        return Err(bad("range.writeCells", "range too large"));
+    }
+    // The cells the block holds, row by row. A row that is not an array is one cell.
+    let grid: Vec<Vec<&Json>> =
+        rows.iter().map(|row| match row.as_array() { Some(a) => a.iter().collect(), None => vec![row] }).collect();
+    if grid.len() as u32 > area.height() || grid.iter().any(|row| row.len() as u32 > area.width()) {
+        return Err(bad("range.writeCells", "the cells do not fit the range"));
+    }
+    let mut count = 0;
+    edit(s, |cx| {
+        for (ri, row) in grid.iter().enumerate() {
+            for (ci, spec) in row.iter().enumerate() {
+                let Some(at) = area.start.offset(ri as i64, ci as i64) else { continue };
+                write_cell(cx, sheet, at, spec)?;
+                count += 1;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({"cells": count}))
+}
+
+/// Writes one cell as its descriptor says.
+fn write_cell(cx: &mut crate::cmd::Ctx, sheet: usize, at: CellRef, spec: &Json) -> Result<()> {
+    let Some(obj) = spec.as_object() else {
+        // `null` clears the cell: its content and its format go.
+        cx.sheet_mut(sheet)?.remove_cell(at);
+        cx.touch(sheet, at);
+        return Ok(());
+    };
+    if obj.get("unchanged").and_then(Json::as_bool) == Some(true) {
+        return Ok(());
+    }
+    // The format the cell wears: the one the descriptor states, or the one it has.
+    let style = match obj.get("style") {
+        Some(patch) => style_of(&mut cx.wb, patch)?,
+        None => cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
+    };
+    let cell = if let Some(v) = obj.get("value") {
+        Some(Cell { value: value_of(v)?, formula: None, style, py: None })
+    } else if let Some(t) = obj.get("input") {
+        let input = t.as_str().ok_or_else(|| bad("range.writeCells", "`input` must be a string"))?;
+        // The formula is written as it comes: the sender adjusted it for this cell already.
+        cx.sheet_mut(sheet)?.set_style(at, style);
+        input_to_cell(input, sheet, at, &mut cx.wb)?
+    } else if let Some(t) = obj.get("error") {
+        let text = t.as_str().ok_or_else(|| bad("range.writeCells", "`error` must be a string"))?;
+        let err = gridcraft_core::CellError::parse(text).ok_or_else(|| bad("range.writeCells", format!("not an error: `{text}`")))?;
+        Some(Cell { value: Value::Error(err), formula: None, style, py: None })
+    } else {
+        // No content stated: the cell is empty.
+        Some(Cell { value: Value::Empty, formula: None, style, py: None })
+    };
+    let sh = cx.sheet_mut(sheet)?;
+    match cell {
+        Some(c) => sh.set_cell(at, c),
+        None => {
+            sh.remove_cell(at);
+        }
+    }
+    crate::cmd::data::grow_autofilter(sh, at);
+    cx.touch(sheet, at);
+    Ok(())
+}
+
+/// The value a descriptor states, kept as it is.
+fn value_of(v: &Json) -> Result<Value> {
+    Ok(match v {
+        Json::Null => Value::Empty,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => Value::number(n.as_f64().unwrap_or(0.0)),
+        Json::String(s) => gridcraft_core::cap_value(Value::text(s.as_str())),
+        other => return Err(bad("range.writeCells", format!("not a value: {other}"))),
+    })
+}
+
+/// The format a descriptor states: the workbook's own default with the attributes it names.
+fn style_of(wb: &mut gridcraft_model::Workbook, patch: &Json) -> Result<StyleId> {
+    let mut style: Style = wb.styles.get(StyleId::DEFAULT).clone();
+    if let Some(code) = patch.get("numFmt").or_else(|| patch.get("num_fmt")) {
+        let code = code.as_str().ok_or_else(|| bad("range.writeCells", "`numFmt` must be a string"))?;
+        style.num_fmt = NumFmt::new(code);
+    }
+    if let Some(bold) = patch.get("bold") {
+        style.font.bold = bold.as_bool().ok_or_else(|| bad("range.writeCells", "`bold` must be true or false"))?;
+    }
+    if let Some(italic) = patch.get("italic") {
+        style.font.italic = italic.as_bool().ok_or_else(|| bad("range.writeCells", "`italic` must be true or false"))?;
+    }
+    if let Some(color) = patch.get("fontColor") {
+        style.font.color = color_of(color)?;
+    }
+    if let Some(color) = patch.get("fillColor") {
+        style.fill = Fill::solid(color_of(color)?);
+    }
+    Ok(wb.styles.intern(style))
+}
+
+/// A colour a descriptor names, as `#RRGGBB`.
+fn color_of(v: &Json) -> Result<Color> {
+    let text = v.as_str().ok_or_else(|| bad("range.writeCells", "a colour must be a string"))?;
+    Color::from_hex(text).ok_or_else(|| bad("range.writeCells", format!("not a colour: `{text}`")))
 }
