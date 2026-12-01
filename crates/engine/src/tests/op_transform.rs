@@ -204,6 +204,14 @@ fn a_band_of_one_row_moves_with_the_rows_above_it() {
 }
 
 #[test]
+fn a_band_of_one_column_moves_with_the_columns_before_it() {
+    let pending = an_op("home.deleteColumns", json!({"cols": "C"}));
+    let remote = an_op("home.insertColumns", json!({"cols": "A:A", "count": 2}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(band_of(&op, "cols"), "E:E", "the two columns the other machine put in came before it");
+}
+
+#[test]
 fn a_column_band_past_z_is_read_as_it_is_written() {
     let pending = an_op("home.deleteColumns", json!({"cols": "AA:AB"}));
     let remote = an_op("home.insertColumns", json!({"cols": "A:A", "count": 1}));
@@ -321,12 +329,14 @@ fn the_two_ways_round_come_to_the_same_sheet() {
 /// Each pair finds its way: the change either moves, or says why it cannot be applied.
 #[test]
 fn every_pair_of_changes_finds_its_way() {
+    let mut sized = s();
+    sized.execute("selection.set", json!({"range": "A2:E5"})).unwrap();
     let pendings = [
         ("cell.set", an_op("cell.set", json!({"cell": "A5", "input": "x"}))),
         ("home.bold", an_op("home.bold", json!({"range": "A1:B2"}))),
         ("home.insertRows", an_op("home.insertRows", json!({"rows": "3:3", "count": 1}))),
         ("home.deleteRows", an_op("home.deleteRows", json!({"rows": "5:6"}))),
-        ("home.rowHeight", an_op("home.rowHeight", json!({"height": 20}))),
+        ("home.rowHeight", op_from(&mut sized, "home.rowHeight", json!({"height": 20}))),
     ];
     let remotes = [
         ("home.insertRows", an_op("home.insertRows", json!({"rows": "2:2", "count": 2}))),
