@@ -204,6 +204,55 @@ fn a_cell_written_as_null_is_cleared() {
 }
 
 #[test]
+fn a_paste_of_text_from_the_system_clipboard_is_carried_too() {
+    let mut a = s();
+    let (ops, warnings) = recorder(&mut a);
+    a.execute("edit.paste", json!({"at": "A1", "text": "one\ttwo\nthree\tfour\n"})).unwrap();
+    let ops = ops_of(&ops);
+    assert_eq!(ops.len(), 1, "one command, one op");
+    assert_eq!(ops[0].id, "range.writeCells");
+    assert_eq!(ops[0].params["range"], json!("A1:B2"), "the cells the text filled");
+    assert_eq!(
+        ops[0].params["cells"],
+        json!([[{"value": "one", "style": {}}, {"value": "two", "style": {}}],
+                [{"value": "three", "style": {}}, {"value": "four", "style": {}}]])
+    );
+    assert!(warnings_of(&warnings).is_empty());
+    let mut b = s();
+    for op in ops.iter() {
+        b.execute("collab.apply", json!({"op": op, "origin": "other"})).unwrap();
+    }
+    assert_eq!(v(&b, "A1"), Value::text("one"));
+    assert_eq!(v(&b, "B2"), Value::text("four"));
+    assert_eq!(a.doc().unwrap().wb, b.doc().unwrap().wb, "the two workbooks are the same");
+}
+
+#[test]
+fn a_paste_onto_another_sheet_is_carried_onto_that_sheet() {
+    let mut a = s();
+    a.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
+    a.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    a.execute("range.setValues", json!({"range": "Sheet1!A1", "values": [[1, 2]]})).unwrap();
+    a.execute("edit.copy", json!({"range": "A1:B1"})).unwrap();
+    let (ops, _) = recorder(&mut a);
+    a.execute("edit.pasteSpecial", json!({"what": "all", "at": "A1", "sheet": "Other"})).unwrap();
+    let ops = ops_of(&ops);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].sheet, "Other", "the sheet the paste wrote on");
+    assert_eq!(ops[0].params["sheet"], json!("Other"));
+    assert_eq!(ops[0].params["range"], json!("A1:B1"));
+    let mut b = s();
+    b.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
+    b.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    b.execute("range.setValues", json!({"range": "Sheet1!A1", "values": [[1, 2]]})).unwrap();
+    for op in ops.iter() {
+        b.execute("collab.apply", json!({"op": op, "origin": "other"})).unwrap();
+    }
+    let other = b.doc().unwrap().wb.sheet_index("Other").unwrap();
+    assert_eq!(b.doc().unwrap().wb.sheets[other].value(gridcraft_core::CellRef::parse("B1").unwrap()), Value::number(2.0));
+}
+
+#[test]
 fn a_paste_that_is_refused_sends_no_op() {
     let mut s = s();
     s.execute("edit.copy", json!({"range": "A1"})).unwrap();
