@@ -47,7 +47,7 @@ pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
 pub use op::{OpRecord, OpSink, OpWarning, OpWarningSink};
-pub use op_rebase::{MAX_PENDING, Rebase, Rebased};
+pub use op_rebase::{CollabStatus, MAX_PENDING, Rebase, Rebased};
 pub use op_transform::{Transformed, transform_op};
 pub use selection::Selection;
 pub use windows::{Target, TargetGuard, WindowState, WindowView};
@@ -635,6 +635,12 @@ pub struct Session {
     /// The state of the collaboration: the changes this session is waiting for, and the workbook
     /// the other machines last confirmed (see [`op_rebase`]).
     rebase: Option<Rebase>,
+    /// The session is behind the other machines: the whole file is needed again before it can
+    /// follow them (see [`op_rebase`]).
+    needs_resync: bool,
+    /// Why the session needs the whole file again: `unsupported_change`, `too_many_pending`,
+    /// `send_failed` or `gap`.
+    resync_reason: Option<String>,
     /// The changes the action in progress made, waiting to be sent when the outermost command
     /// finishes: one action sends its changes, in the order it made them.
     pending_ops: Vec<PendingOp>,
@@ -798,6 +804,40 @@ impl Session {
         self.read_only
     }
 
+    /// Whether the session needs the whole file again before it can follow the other machines.
+    ///
+    /// A change the collaboration cannot carry, a change that could not be sent, or a change the
+    /// server skipped leaves this session behind: the host has to send the whole file again
+    /// ([`op_rebase::Session::collab_resynced`]).
+    pub fn needs_resync(&self) -> bool {
+        self.needs_resync
+    }
+
+    /// Why the session needs the whole file again: `unsupported_change`, `too_many_pending`,
+    /// `send_failed` or `gap`.
+    pub fn resync_reason(&self) -> Option<&str> {
+        self.resync_reason.as_deref()
+    }
+
+    /// Whether the session sends its changes to other machines.
+    ///
+    /// A session with no sink keeps its changes to itself, as it did before: the collaboration's
+    /// bookkeeping says nothing about such a session.
+    fn collaborating(&self) -> bool {
+        self.op_sink.is_some()
+    }
+
+    /// Marks the session as needing the whole file again.
+    ///
+    /// The reason says why. The first reason is the one kept: it is the one that explains the
+    /// state the session is in.
+    pub(crate) fn mark_resync(&mut self, reason: &str) {
+        if !self.needs_resync {
+            self.resync_reason = Some(reason.to_string());
+        }
+        self.needs_resync = true;
+    }
+
     /// Sets where the session sends the changes it makes.
     ///
     /// After every command that changed the workbook, the session sends an [`OpRecord`] with
@@ -859,7 +899,13 @@ impl Session {
                 // The warning waits for the outermost command: a command run by another
                 // command does not warn twice.
                 if self.depth == 0 {
-                    self.pending_warning = Some(OpWarning { id: id.to_string(), reason });
+                    self.pending_warning = Some(OpWarning { id: id.to_string(), reason: format!("{reason} (`resync_needed`)") });
+                }
+                // The workbook changed in a way no op can describe: the other machines need the
+                // whole file again, and so does this session. It cannot follow them until the
+                // host has sent the file.
+                if self.collaborating() {
+                    self.mark_resync("unsupported_change");
                 }
             }
             op::Emission::Silent => {}
@@ -890,10 +936,12 @@ impl Session {
     /// session starts waiting.
     fn wait_for_answer(&mut self, op: OpRecord, base: Arc<Workbook>) {
         let doc = op.doc.unwrap_or_default();
-        let rebase = self.rebase.get_or_insert_with(|| Rebase { doc, confirmed: base.clone(), pending: Vec::new() });
+        let rebase = self
+            .rebase
+            .get_or_insert_with(|| Rebase { doc, confirmed: base.clone(), pending: Vec::new(), last_server_seq: None });
         if rebase.doc != doc {
             // Another workbook: the collaboration starts again on it.
-            *rebase = Rebase { doc, confirmed: base, pending: Vec::new() };
+            *rebase = Rebase { doc, confirmed: base, pending: Vec::new(), last_server_seq: None };
         }
         rebase.pending.push(op);
         if rebase.pending.len() > op_rebase::MAX_PENDING {
@@ -947,8 +995,12 @@ impl Session {
                 sink(record.clone());
             }
             if sent {
-                // The change is on its way: it waits for the server's answer.
-                self.wait_for_answer(record, base);
+                // The change is on its way: it waits for the server's answer. A session that is
+                // already behind the other machines waits for nothing: the whole file is needed
+                // again, and the answer would be about a change the session no longer has.
+                if !self.needs_resync {
+                    self.wait_for_answer(record, base);
+                }
             }
         }
     }

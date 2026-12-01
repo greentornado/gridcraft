@@ -44,6 +44,34 @@ pub struct Rebase {
     pub confirmed: Arc<Workbook>,
     /// The changes this session made that the server has not confirmed yet, oldest first.
     pub pending: Vec<OpRecord>,
+    /// The number the server gave the last change it sent for this workbook.
+    ///
+    /// The server numbers the changes it sends: a change whose number is one this session has
+    /// already seen is one the server sent twice, and a change whose number skips one is a
+    /// change this session missed.
+    pub last_server_seq: Option<u64>,
+}
+
+/// What the collaboration is waiting for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabStatus {
+    /// Whether the session needs the whole file again before it can follow the other machines.
+    pub needs_resync: bool,
+    /// Why the session needs the whole file again: `unsupported_change`, `too_many_pending`,
+    /// `send_failed` or `gap`.
+    pub reason: Option<String>,
+    /// How many changes are waiting for an answer.
+    pub pending: usize,
+    /// The number the server gave the last change it sent.
+    pub last_server_seq: Option<u64>,
+}
+
+/// The error a session that is behind the other machines gives: the whole file is needed again.
+pub(crate) fn resync_needed() -> EngineError {
+    EngineError::Other(
+        "resync_needed: the whole file is needed again before this session can follow the other machines.".into(),
+    )
 }
 
 /// What a session did with the changes that were waiting.
@@ -154,6 +182,12 @@ impl Session {
         if !crate::op::carried(&remote.id) {
             return Err(EngineError::Other(format!("`{}` is not a change another machine can send.", remote.id)));
         }
+        // The session is behind the other machines: the whole file is needed again. A change
+        // that landed now would land on a workbook that is not the one the other machines have,
+        // and the local changes would go with it.
+        if self.needs_resync {
+            return Err(resync_needed());
+        }
         let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
         // The state of the collaboration: the workbook the other machines have, and the changes
         // that are waiting for an answer.
@@ -243,6 +277,56 @@ impl Session {
         Ok(())
     }
 
+    /// The host has sent the whole file again: the session can follow the other machines again.
+    ///
+    /// The host sends the file after it has loaded the latest one, so the workbook on the
+    /// screen is the workbook the other machines have. The changes that were waiting are gone:
+    /// the file has them. The number the server gave the last change it sent is remembered, so
+    /// a change the server sends again is left alone.
+    pub fn collab_resynced(&mut self, server_seq: Option<u64>) -> Result<()> {
+        let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
+        self.begin_rebase(uid);
+        let workbook = self.active().map(|d| d.wb.clone());
+        if let Some(rebase) = self.rebase.as_mut() {
+            rebase.pending.clear();
+            if let Some(workbook) = workbook {
+                rebase.confirmed = workbook;
+            }
+            if let Some(seq) = server_seq {
+                rebase.last_server_seq = Some(seq);
+            }
+        }
+        self.needs_resync = false;
+        self.resync_reason = None;
+        Ok(())
+    }
+
+    /// The number the server gave the last change it sent, right after this session joined.
+    ///
+    /// The changes that come after it are the ones this session has not seen: the first one
+    /// that follows it is the next one, and a change that skips one means this session missed
+    /// one.
+    pub fn collab_set_base(&mut self, server_seq: u64) -> Result<()> {
+        let Some(uid) = self.active().map(|d| d.uid) else { return Err(EngineError::NoDocument) };
+        self.begin_rebase(uid);
+        if let Some(rebase) = self.rebase.as_mut() {
+            rebase.last_server_seq = Some(server_seq);
+        }
+        Ok(())
+    }
+
+    /// What the collaboration is waiting for: whether the session needs the whole file again,
+    /// why, how many changes are waiting for an answer, and the number the server gave the last
+    /// change it sent.
+    pub fn collab_status(&self) -> CollabStatus {
+        CollabStatus {
+            needs_resync: self.needs_resync,
+            reason: self.resync_reason.clone(),
+            pending: self.rebase.as_ref().map(|rebase| rebase.pending.len()).unwrap_or(0),
+            last_server_seq: self.rebase.as_ref().and_then(|rebase| rebase.last_server_seq),
+        }
+    }
+
     /// Starts the state of the collaboration on `uid`, if it is not started yet.
     ///
     /// A session that starts another workbook begins again on it: the changes that were waiting
@@ -252,7 +336,7 @@ impl Session {
             return;
         }
         let Some(confirmed) = self.active().map(|d| d.wb.clone()) else { return };
-        self.rebase = Some(Rebase { doc: uid, confirmed, pending: Vec::new() });
+        self.rebase = Some(Rebase { doc: uid, confirmed, pending: Vec::new(), last_server_seq: None });
     }
 
     /// Puts the workbook back to the state the other machines confirmed.

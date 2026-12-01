@@ -1,0 +1,122 @@
+//! The session that is behind the other machines: the whole file is needed again.
+//!
+//! A change the collaboration cannot carry, a change that could not be sent, or a change the
+//! server skipped leaves the session behind. The host then sends the whole file again, and the
+//! session says it has it (`collab.resynced`).
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use super::s;
+use crate::{OpRecord, OpSink, OpWarning, OpWarningSink, Session};
+
+/// The ops a session has sent.
+type Ops = Arc<Mutex<Vec<OpRecord>>>;
+/// The warnings a session has sent.
+type Warnings = Arc<Mutex<Vec<OpWarning>>>;
+
+/// A session that keeps every op it makes and every warning it sends.
+fn recorder(s: &mut Session) -> (Ops, Warnings) {
+    let ops: Ops = Arc::new(Mutex::new(Vec::new()));
+    let warnings: Warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink: OpSink = {
+        let ops = ops.clone();
+        Box::new(move |op| ops.lock().unwrap_or_else(|e| e.into_inner()).push(op))
+    };
+    let warn: OpWarningSink = {
+        let warnings = warnings.clone();
+        Box::new(move |warning| warnings.lock().unwrap_or_else(|e| e.into_inner()).push(warning))
+    };
+    s.set_op_sink(Some(sink));
+    s.set_op_warning_sink(Some(warn));
+    (ops, warnings)
+}
+
+/// The number of changes waiting for an answer, as the session says it.
+fn pending(s: &mut Session) -> u64 {
+    s.execute("collab.status", json!({})).unwrap()["pending"].as_u64().unwrap()
+}
+
+/// A command the collaboration does not carry: it changes the workbook, and no op describes it.
+const NOT_CARRIED: &str = "home.fontName";
+
+#[test]
+fn a_change_the_collaboration_cannot_carry_needs_the_whole_file_again() {
+    let mut s = s();
+    let (_ops, warnings) = recorder(&mut s);
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    assert!(s.needs_resync(), "the session cannot follow the other machines any more");
+    assert_eq!(s.resync_reason(), Some("unsupported_change"), "the reason says why");
+    let warnings = warnings.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!warnings.is_empty(), "the host is told");
+    assert!(warnings[0].reason.contains("whole file"), "the host knows what to do: {}", warnings[0].reason);
+}
+
+#[test]
+fn a_change_from_another_machine_waits_for_the_whole_file() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let err = s
+        .execute("collab.receive", json!({"op": {"id": "cell.set", "params": {"cell": "B1", "input": "other"}}}))
+        .unwrap_err();
+    assert!(err.to_string().contains("resync_needed"), "the error says what is needed: {err}");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the workbook keeps the local change");
+}
+
+#[test]
+fn a_change_that_would_change_the_workbook_waits_for_the_whole_file_too() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let err = s
+        .execute("collab.apply", json!({"op": {"id": "cell.set", "params": {"cell": "B1", "input": "other"}}}))
+        .unwrap_err();
+    assert!(err.to_string().contains("resync_needed"), "the error says what is needed: {err}");
+    assert_eq!(*s.doc().unwrap().wb, *before, "the workbook keeps the local change");
+}
+
+#[test]
+fn a_local_change_still_runs_while_the_session_is_behind() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    assert_eq!(pending(&mut s), 1, "the change waits for an answer");
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "input": "two"})).unwrap();
+    assert_eq!(
+        s.execute("cell.get", json!({"cell": "A2"})).unwrap()["value"],
+        json!("two"),
+        "the local change runs"
+    );
+    assert_eq!(pending(&mut s), 1, "but it does not wait for an answer: the whole file is needed again");
+}
+
+#[test]
+fn the_whole_file_the_host_sent_clears_the_state() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    assert!(s.needs_resync());
+    s.execute("collab.resynced", json!({"serverSeq": 7})).unwrap();
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["needsResync"], json!(false), "the session follows the other machines again");
+    assert!(status["reason"].is_null(), "and there is no reason left");
+    assert_eq!(status["pending"], json!(0), "the changes that were waiting are in the file");
+    assert_eq!(status["lastServerSeq"], json!(7), "the number the server gave is remembered");
+}
+
+#[test]
+fn a_session_that_collaborates_with_nobody_never_needs_the_whole_file_again() {
+    let mut s = s();
+    // No sink: the session keeps its changes to itself, as it did before.
+    s.execute(NOT_CARRIED, json!({"range": "A1", "name": "Georgia"})).unwrap();
+    assert!(!s.needs_resync(), "a session that sends nothing to nobody needs nothing from anyone");
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["needsResync"], json!(false));
+    assert_eq!(status["pending"], json!(0));
+}

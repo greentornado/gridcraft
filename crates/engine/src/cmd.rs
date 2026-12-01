@@ -217,7 +217,9 @@ pub fn allowed_in_read_only(id: &str, spec: &CommandSpec) -> bool {
     }
     // A change another machine made is not the reader's change: it lands whether the reader may
     // edit the workbook or not, and the answer that confirms it is about the collaboration.
-    if matches!(id, "collab.receive" | "collab.ack") {
+    // The whole file the host sends again is about the collaboration too, as is the number the
+    // server gave the last change it sent.
+    if matches!(id, "collab.receive" | "collab.ack" | "collab.resynced" | "collab.setBase") {
         return true;
     }
     // A query only reads.

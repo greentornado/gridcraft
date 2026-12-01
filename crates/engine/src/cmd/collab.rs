@@ -21,6 +21,11 @@
 //! While the session sends its changes to another machine, undo and redo are off
 //! ([`Session::refused_by_collab_undo`]): the history is this machine's alone, so stepping
 //! through it would leave the other machines with a different workbook.
+//!
+//! A session that is behind the other machines says so: [`collab.status`] tells whether the
+//! whole file is needed again, and [`collab.resynced`] is what the host sends once it has loaded
+//! the latest file. A change from another machine is left alone until then: it would land on a
+//! workbook that is not the one the other machines have, and the local changes would go with it.
 
 use serde_json::{Value as Json, json};
 
@@ -66,6 +71,33 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             ack
         ),
+        cmd!(
+            noundo "collab.resynced",
+            "Whole File Received",
+            [],
+            None,
+            "{serverSeq?: u64} → {resynced: true, serverSeq?: u64}",
+            always,
+            resynced
+        ),
+        cmd!(
+            noundo "collab.setBase",
+            "Set Server Base",
+            [],
+            None,
+            "{serverSeq: u64} → {base: u64}",
+            always,
+            set_base
+        ),
+        cmd!(
+            query "collab.status",
+            "Collaboration Status",
+            [],
+            None,
+            "{} → {needsResync: bool, reason?: string, pending: number, lastServerSeq?: u64}",
+            always,
+            status
+        ),
     ]
 }
 
@@ -100,6 +132,11 @@ fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
 /// that just landed is not in them. Restoring one would take the other machine's change back
 /// with it, so the history goes with the change.
 fn apply(s: &mut Session, p: &Json) -> Result<Json> {
+    // The session is behind the other machines: the whole file is needed again. A change that
+    // landed now would land on a workbook that is not the one the other machines have.
+    if s.needs_resync() {
+        return Err(crate::op_rebase::resync_needed());
+    }
     let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.apply", "missing `op`"))?;
     let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.apply", "missing `op.id`"))?;
     let record = op_record(op, "collab.apply")?;
@@ -146,6 +183,34 @@ fn ack(s: &mut Session, p: &Json) -> Result<Json> {
     let seq = p.get("seq").and_then(Json::as_u64).ok_or_else(|| bad("collab.ack", "missing `seq`"))?;
     s.collab_ack(seq)?;
     Ok(json!({ "confirmed": true, "seq": seq }))
+}
+
+/// The host has sent the whole file again: the session can follow the other machines again.
+///
+/// The host sends this after it has loaded the latest file, so the workbook on the screen is the
+/// workbook the other machines have. The changes that were waiting are gone: the file has them.
+fn resynced(s: &mut Session, p: &Json) -> Result<Json> {
+    let seq = p.get("serverSeq").and_then(Json::as_u64);
+    s.collab_resynced(seq)?;
+    Ok(json!({ "resynced": true, "serverSeq": seq }))
+}
+
+/// The number the server gave the last change it sent, right after this session joined.
+fn set_base(s: &mut Session, p: &Json) -> Result<Json> {
+    let seq = p.get("serverSeq").and_then(Json::as_u64).ok_or_else(|| bad("collab.setBase", "missing `serverSeq`"))?;
+    s.collab_set_base(seq)?;
+    Ok(json!({ "base": seq }))
+}
+
+/// What the collaboration is waiting for.
+fn status(s: &mut Session, _p: &Json) -> Result<Json> {
+    let status = s.collab_status();
+    Ok(json!({
+        "needsResync": status.needs_resync,
+        "reason": status.reason,
+        "pending": status.pending,
+        "lastServerSeq": status.last_server_seq,
+    }))
 }
 
 /// The op a host page sent, read out of the parameters of a command.
