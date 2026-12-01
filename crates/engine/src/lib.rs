@@ -18,6 +18,7 @@ pub mod io;
 pub mod links;
 pub mod macros;
 pub mod op;
+pub mod op_rebase;
 pub mod op_transform;
 pub mod outline;
 pub mod paper;
@@ -46,6 +47,7 @@ pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
 pub use op::{OpRecord, OpSink, OpWarning, OpWarningSink};
+pub use op_rebase::{MAX_PENDING, Rebase, Rebased};
 pub use op_transform::{Transformed, transform_op};
 pub use selection::Selection;
 pub use windows::{Target, TargetGuard, WindowState, WindowView};
@@ -119,6 +121,9 @@ struct PendingOp {
     params: Json,
     sheet: String,
     doc: Option<u64>,
+    /// The workbook as it was before the change: the state the other machines have, when this
+    /// session starts waiting for an answer.
+    base: Arc<Workbook>,
 }
 
 /// A group opened with [`Session::group_begin`]. Hand it back to [`Session::group_end`]
@@ -627,6 +632,9 @@ pub struct Session {
     /// The count of the ops this session has sent. It goes up by one per op and never falls,
     /// whatever the journal does (the journal drops its oldest entries).
     op_seq: u64,
+    /// The state of the collaboration: the changes this session is waiting for, and the workbook
+    /// the other machines last confirmed (see [`op_rebase`]).
+    rebase: Option<Rebase>,
     /// The change the action in progress made, waiting to be sent when the outermost command
     /// finishes: one action sends one op.
     pending_op: Option<PendingOp>,
@@ -808,6 +816,16 @@ impl Session {
         self.op_warning_sink = sink;
     }
 
+    /// Sends a warning about the collaboration to the host, if it listens.
+    ///
+    /// The warning says what happened to a change of the collaboration: one that could not be
+    /// applied, one that was dropped, or one the session cannot keep waiting for.
+    pub(crate) fn warn_op(&mut self, id: &str, reason: String) {
+        if let Some(sink) = self.op_warning_sink.as_ref() {
+            sink(OpWarning { id: id.to_string(), reason });
+        }
+    }
+
     /// How many ops the session has sent.
     pub fn op_count(&self) -> u64 {
         self.op_seq
@@ -825,10 +843,10 @@ impl Session {
 
     /// Records the change a command made, waiting to be sent when the outermost command
     /// finishes.
-    fn record_op(&mut self, id: &str, uid: u64, wb: &Workbook, selection: &Selection, params: &Json, result: &Json) {
+    fn record_op(&mut self, id: &str, uid: u64, wb: &Arc<Workbook>, selection: &Selection, params: &Json, result: &Json) {
         match op::emission(wb, selection, id, params, result) {
             op::Emission::Op { id, params, sheet } => {
-                self.pending_op = Some(PendingOp { id, params, sheet, doc: Some(uid) });
+                self.pending_op = Some(PendingOp { id, params, sheet, doc: Some(uid), base: wb.clone() });
                 self.pending_changes = self.pending_changes.saturating_add(1);
             }
             op::Emission::Unsupported(reason) => {
@@ -851,6 +869,32 @@ impl Session {
         let (uid, wb, selection) = (*uid, wb.clone(), selection.clone());
         let outcome = result.as_ref().ok();
         self.record_op(id, uid, &wb, &selection, &cmd::journal_params(params), outcome.unwrap_or(&Json::Null));
+    }
+
+    /// The change waits for the server's answer: it stays in the waiting list until the server
+    /// confirms it (see [`op_rebase`]).
+    ///
+    /// The workbook as it was before the change is the state the other machines have, when this
+    /// session starts waiting.
+    fn wait_for_answer(&mut self, op: OpRecord, base: Arc<Workbook>) {
+        let doc = op.doc.unwrap_or_default();
+        let rebase = self.rebase.get_or_insert_with(|| Rebase { doc, confirmed: base.clone(), pending: Vec::new() });
+        if rebase.doc != doc {
+            // Another workbook: the collaboration starts again on it.
+            *rebase = Rebase { doc, confirmed: base, pending: Vec::new() };
+        }
+        rebase.pending.push(op);
+        if rebase.pending.len() > op_rebase::MAX_PENDING {
+            // The session cannot keep every change and move it onto the new workbook: the whole
+            // file is needed again.
+            self.warn_op(
+                "collab.pending",
+                format!(
+                    "more than {} changes are waiting for an answer (`resync_needed`): the other machines need the whole file again.",
+                    op_rebase::MAX_PENDING
+                ),
+            );
+        }
     }
 
     /// Sends what the action that just finished owes the other machines: the op for the
@@ -876,8 +920,14 @@ impl Session {
         if let Some(op) = op {
             self.op_seq = self.op_seq.saturating_add(1);
             let record = OpRecord { seq: self.op_seq, id: op.id, params: op.params, sheet: op.sheet, doc: op.doc };
+            let base = op.base;
+            let sent = self.op_sink.is_some();
             if let Some(sink) = self.op_sink.as_ref() {
-                sink(record);
+                sink(record.clone());
+            }
+            if sent {
+                // The change is on its way: it waits for the server's answer.
+                self.wait_for_answer(record, base);
             }
         } else if let Some(warning) = warning
             && let Some(sink) = self.op_warning_sink.as_ref()

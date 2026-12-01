@@ -9,6 +9,11 @@
 //! [`crate::op`]): the command that ran and the parameters it ran with, made explicit by the
 //! machine that sent it. The receiver keeps its own view (its selection, the sheet it shows).
 //!
+//! [`collab.receive`] applies the same change the way a session that is waiting for an answer
+//! does: the changes this session has not had confirmed yet are moved onto the workbook the
+//! change left behind (see [`crate::op_rebase`]). [`collab.ack`] is the server's answer that one
+//! of those changes is confirmed.
+//!
 //! The change is not a step of the receiver's own history, and the steps it kept go with it:
 //! they are snapshots of a workbook that no longer exists, and restoring one would take the
 //! other machine's change back too.
@@ -20,6 +25,7 @@
 use serde_json::{Value as Json, json};
 
 use super::{CommandSpec, EngineError, Result, always, bad, bool_param, cmd};
+use crate::op::OpRecord;
 use crate::Session;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -41,6 +47,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string} → {applied: true, id, origin}",
             always,
             apply
+        ),
+        cmd!(
+            noundo "collab.receive",
+            "Receive Change From Another Machine",
+            [],
+            None,
+            "{op: {seq?: u64, id: \"cell.set\", params: {}, sheet?: \"Sheet1\"}, origin?: string} → {applied: true, id, rebased: number, dropped: number}",
+            always,
+            receive
+        ),
+        cmd!(
+            noundo "collab.ack",
+            "Confirm Own Change",
+            [],
+            None,
+            "{seq: u64} → {confirmed: true, seq}",
+            always,
+            ack
         ),
     ]
 }
@@ -78,31 +102,9 @@ fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
 fn apply(s: &mut Session, p: &Json) -> Result<Json> {
     let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.apply", "missing `op`"))?;
     let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.apply", "missing `op.id`"))?;
-    if !crate::op::carried(id) {
-        return Err(EngineError::Other(format!("`{id}` is not a change another machine can send.")));
-    }
-    let mut params = op.get("params").cloned().unwrap_or_else(|| Json::Object(Default::default()));
-    // The op names the sheet it worked on. The parameters name it too, but a command that
-    // takes no sheet parameter gets it here.
-    if let Some(sheet) = op.get("sheet").and_then(Json::as_str)
-        && !params.get("sheet").is_some_and(|v| !v.is_null())
-    {
-        params = crate::op::with(&params, &[("sheet", Json::String(sheet.to_string()))]);
-    }
-    // The view the receiver shows: it keeps it, whatever the change does to the workbook.
-    let before = s.doc().ok().map(|d| (d.selection.clone(), d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default()));
+    let record = op_record(op, "collab.apply")?;
     let doc = s.active().map(|d| d.uid);
-    let outcome = s.while_applying_remote(|s| s.execute(id, params));
-    if let Some((selection, sheet)) = before
-        && let Some(d) = s.active_mut()
-    {
-        d.selection = selection;
-        // The sheet it shows is its own: a sheet the change added or took away moves it, and
-        // the sheet it showed before is the one it shows again.
-        if let Some(i) = d.wb.sheet_index(&sheet) {
-            d.wb.set_active_sheet(i);
-        }
-    }
+    let outcome = apply_change(s, &record);
     // The steps this session kept are of a workbook the change has just left behind: restoring
     // one would take the other machine's change back with it. They go with the change, whether
     // the change landed or not: a change that failed halfway leaves the same steps stale.
@@ -115,3 +117,88 @@ fn apply(s: &mut Session, p: &Json) -> Result<Json> {
     outcome?;
     Ok(json!({ "applied": true, "id": id, "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default() }))
 }
+
+/// Takes a change another machine made, and moves the changes this session is waiting for onto
+/// it.
+///
+/// The change lands on the workbook the other machines confirmed, and the changes that were
+/// waiting are put on top of it again, moved onto the grid the change left behind. A waiting
+/// change that cannot be applied any more is dropped with a reason, and the host is told.
+fn receive(s: &mut Session, p: &Json) -> Result<Json> {
+    let op = p.get("op").filter(|v| v.is_object()).ok_or_else(|| bad("collab.receive", "missing `op`"))?;
+    let id = op.get("id").and_then(Json::as_str).ok_or_else(|| bad("collab.receive", "missing `op.id`"))?;
+    let record = op_record(op, "collab.receive")?;
+    let outcome = s.collab_receive(record)?;
+    Ok(json!({
+        "applied": true,
+        "id": id,
+        "rebased": outcome.kept,
+        "dropped": outcome.dropped,
+        "origin": p.get("origin").and_then(Json::as_str).unwrap_or_default(),
+    }))
+}
+
+/// The server confirmed one of the changes this session made.
+///
+/// The change leaves the waiting list, and the confirmed workbook moves on. The change has to be
+/// the next one waiting: the server confirms the changes in the order it gave them.
+fn ack(s: &mut Session, p: &Json) -> Result<Json> {
+    let seq = p.get("seq").and_then(Json::as_u64).ok_or_else(|| bad("collab.ack", "missing `seq`"))?;
+    s.collab_ack(seq)?;
+    Ok(json!({ "confirmed": true, "seq": seq }))
+}
+
+/// The op a host page sent, read out of the parameters of a command.
+///
+/// A change that names no sheet lands on the sheet the receiver shows. A change that names an
+/// empty sheet does not say where it belongs: it is refused.
+fn op_record(op: &Json, cmd: &str) -> Result<OpRecord> {
+    let sheet = op.get("sheet").and_then(Json::as_str).unwrap_or_default();
+    if op.get("sheet").is_some_and(|v| v.is_string()) && sheet.is_empty() {
+        return Err(bad(cmd, "the change does not name a sheet"));
+    }
+    Ok(OpRecord {
+        seq: op.get("seq").and_then(Json::as_u64).unwrap_or_default(),
+        id: op.get("id").and_then(Json::as_str).unwrap_or_default().to_string(),
+        params: op.get("params").cloned().unwrap_or_else(|| Json::Object(Default::default())),
+        sheet: sheet.to_string(),
+        doc: op.get("doc").and_then(Json::as_u64),
+    })
+}
+
+/// Applies a change another machine made to the workbook on the screen.
+///
+/// The change is not sent on, and it is not an undo step of this session: it is somebody else's
+/// change, not this machine's. The receiver keeps its own view: its selection and the sheet it
+/// shows are put back as they were.
+pub(crate) fn apply_change(s: &mut Session, op: &OpRecord) -> Result<()> {
+    let id = op.id.as_str();
+    if !crate::op::carried(id) {
+        return Err(EngineError::Other(format!("`{id}` is not a change another machine can send.")));
+    }
+    let mut params = op.params.clone();
+    // The op names the sheet it worked on. The parameters name it too, but a command that
+    // takes no sheet parameter gets it here. A change that names no sheet lands on the sheet
+    // the receiver shows.
+    if !op.sheet.is_empty()
+        && !params.get("sheet").is_some_and(|v| !v.is_null())
+    {
+        params = crate::op::with(&params, &[("sheet", Json::String(op.sheet.clone()))]);
+    }
+    // The view the receiver shows: it keeps it, whatever the change does to the workbook.
+    let before = s.doc().ok().map(|d| (d.selection.clone(), d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default()));
+    let outcome = s.while_applying_remote(|s| s.execute(id, params));
+    if let Some((selection, sheet)) = before
+        && let Some(d) = s.active_mut()
+    {
+        d.selection = selection;
+        // The sheet it shows is its own: a sheet the change added or took away moves it, and
+        // the sheet it showed before is the one it shows again.
+        if let Some(i) = d.wb.sheet_index(&sheet) {
+            d.wb.set_active_sheet(i);
+        }
+    }
+    outcome?;
+    Ok(())
+}
+
