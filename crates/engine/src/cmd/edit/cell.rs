@@ -455,6 +455,9 @@ pub(super) fn range_write_cells(s: &mut Session, p: &Json) -> Result<Json> {
 /// Writes one cell as its descriptor says.
 fn write_cell(cx: &mut crate::cmd::Ctx, sheet: usize, at: CellRef, spec: &Json) -> Result<()> {
     let Some(obj) = spec.as_object() else {
+        if !spec.is_null() {
+            return Err(bad("range.writeCells", "a cell must be an object or null"));
+        }
         // `null` clears the cell: its content and its format go.
         cx.sheet_mut(sheet)?.remove_cell(at);
         cx.touch(sheet, at);

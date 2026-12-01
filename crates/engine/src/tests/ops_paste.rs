@@ -204,6 +204,17 @@ fn a_cell_written_as_null_is_cleared() {
 }
 
 #[test]
+fn a_block_of_cells_that_does_not_fit_its_range_is_refused() {
+    let mut s = s();
+    let err = s.execute("range.writeCells", json!({"range": "A1:B2", "cells": [[{"value": 1.0}, {"value": 2.0}, {"value": 3.0}]]}));
+    assert!(err.is_err(), "three cells do not fit two columns");
+    let err = s.execute("range.writeCells", json!({"range": "A1:B2", "cells": [[5]]}));
+    assert!(err.is_err(), "a cell must be an object or null");
+    let err = s.execute("range.writeCells", json!({"range": "A1"}));
+    assert!(err.is_err(), "the cells are missing");
+}
+
+#[test]
 fn a_paste_of_text_from_the_system_clipboard_is_carried_too() {
     let mut a = s();
     let (ops, warnings) = recorder(&mut a);
