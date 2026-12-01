@@ -7406,6 +7406,7 @@ mod equation;
 mod json_golden;
 mod macros;
 mod objects;
+mod op_transform;
 mod ops;
 mod python_cells;
 mod python_commands;
