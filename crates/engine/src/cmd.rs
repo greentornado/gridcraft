@@ -210,6 +210,11 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// look (a query), the ones that move the reader's own view or selection, the command that sets
 /// the mode itself (`collab.setReadOnly`), and opening a workbook to look at (the workbook that
 /// opens is read-only too, so a host can send the sheet it shows).
+///
+/// The mode is a convenience of the interface, not a boundary of rights: it stops the commands
+/// that would change the workbook, so that a viewer changes nothing by accident. A host that
+/// shares a workbook with people who may not change it refuses their changes itself: the ops
+/// they send and the files they put up are the server's to refuse.
 pub fn allowed_in_read_only(id: &str, spec: &CommandSpec) -> bool {
     // The mode's own command: it is how the mode is turned on and off.
     if id == "collab.setReadOnly" {

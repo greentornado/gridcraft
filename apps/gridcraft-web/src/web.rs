@@ -70,6 +70,13 @@ pub fn start() {
                     // `?readonly=1`: the sheet is a viewer. Every command that would change the
                     // workbook is refused; the sample is loaded before the mode is on, so there is
                     // something to show.
+                    //
+                    // The mode is a convenience of the interface, not a boundary of rights: it
+                    // stops the commands that would change the workbook, so that the viewer
+                    // changes nothing by accident. It is not a lock, and the host may turn it
+                    // off again. A host that shares a workbook with people who may not change it
+                    // refuses their changes itself: the ops they send and the files they put up
+                    // are the server's to refuse.
                     if matches!(query_param("readonly").as_deref(), Some("1" | "true")) {
                         session.set_read_only(true);
                     }

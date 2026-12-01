@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Read Only",
             [],
             None,
-            "{on?: bool} (without `on` it turns the mode the other way) → {on}: the workbook is read-only, so every command that would change it is refused",
+            "{on?: bool} (without `on` it turns the mode the other way) → {on}: the workbook is read-only, so every command that would change it is refused (the mode is a convenience of the interface, not a lock: the server refuses the changes of a viewer)",
             always,
             set_read_only
         ),
@@ -106,6 +106,13 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The flag is a state of the session, so it is only set between commands: a command that runs
 /// now (a macro, a script) would leave the workbook half changed if the mode turned on in the
 /// middle of it. The command is never refused by the mode it sets.
+///
+/// The mode is a convenience of the interface, not a boundary of rights: it stops the commands
+/// that would change the workbook, so that a viewer changes nothing by accident. It is not a
+/// lock, and it is not kept from the person who looks at the sheet: the command that turns it
+/// off runs even while it is on. A host that shares a workbook with people who may not change
+/// it refuses their changes itself: the ops they send and the files they put up are the
+/// server's to refuse, and the engine's mode says nothing about that.
 fn set_read_only(s: &mut Session, p: &Json) -> Result<Json> {
     // A command run by another command (a macro's step, a script's step) is one level deeper.
     if s.depth() > 1 {

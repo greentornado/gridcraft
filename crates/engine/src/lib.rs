@@ -796,6 +796,12 @@ impl Session {
     ///
     /// The flag is a state of the session, not of a workbook: it holds for every workbook the
     /// session has open.
+    ///
+    /// The mode is a convenience of the interface, not a boundary of rights: it stops the
+    /// commands that would change the workbook, so that a viewer changes nothing by accident.
+    /// It is not a lock, and the command that turns it off runs even while it is on. A host
+    /// that shares a workbook with people who may not change it refuses their changes itself:
+    /// the ops they send and the files they put up are the server's to refuse.
     pub fn set_read_only(&mut self, on: bool) {
         self.read_only = on;
     }
