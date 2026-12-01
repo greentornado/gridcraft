@@ -304,11 +304,78 @@ fn a_change_the_other_machine_could_not_describe_is_dropped() {
     assert!(!reason.is_empty(), "the reason says why: {reason}");
 }
 
+#[test]
+fn a_block_of_cells_the_other_machine_pushed_down_moves_down() {
+    let pending = an_op(
+        "range.writeCells",
+        json!({"range": "A5:B6", "cells": [[{"value": 1.0}, {"value": 2.0}], [{"value": 3.0}, {"value": 4.0}]]}),
+    );
+    let remote = an_op("home.insertRows", json!({"rows": "3:3", "count": 2}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(range_of(&op), "A7:B8", "the two rows the other machine put in came before it");
+    assert_eq!(
+        op.params["cells"],
+        json!([[{"value": 1.0}, {"value": 2.0}], [{"value": 3.0}, {"value": 4.0}]]),
+        "the cells go with the block"
+    );
+}
+
+#[test]
+fn a_block_of_cells_loses_the_row_the_other_machine_deleted() {
+    let pending = an_op(
+        "range.writeCells",
+        json!({"range": "A1:B3", "cells": [[{"value": 1.0}, {"value": 2.0}], [{"value": 3.0}, {"value": 4.0}], [{"value": 5.0}, {"value": 6.0}]]}),
+    );
+    let remote = an_op("home.deleteRows", json!({"rows": "2:2"}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(range_of(&op), "A1:B2", "the block is one row shorter");
+    assert_eq!(
+        op.params["cells"],
+        json!([[{"value": 1.0}, {"value": 2.0}], [{"value": 5.0}, {"value": 6.0}]]),
+        "the cells of the deleted row go with it"
+    );
+}
+
+#[test]
+fn a_block_of_cells_the_other_machine_deleted_whole_is_dropped() {
+    let pending = an_op("range.writeCells", json!({"range": "A1:B2", "cells": [[{"value": 1.0}], [{"value": 2.0}]]}));
+    let remote = an_op("home.deleteRows", json!({"rows": "1:2"}));
+    let reason = dropped(transform_op(&pending, &remote));
+    assert!(reason.contains("deleted"), "the reason says why: {reason}");
+}
+
+#[test]
+fn a_block_of_cells_the_other_machine_pushed_right_moves_right() {
+    let pending = an_op("range.writeCells", json!({"range": "A1:B1", "cells": [[{"value": 1.0}, {"value": 2.0}]]}));
+    let remote = an_op("home.insertColumns", json!({"cols": "A:A", "count": 1}));
+    let op = kept(transform_op(&pending, &remote));
+    assert_eq!(range_of(&op), "B1:C1", "the column the other machine put in came before it");
+    assert_eq!(op.params["cells"], json!([[{"value": 1.0}, {"value": 2.0}]]), "the cells go with the block");
+}
+
+#[test]
+fn the_two_ways_round_come_to_the_same_cells() {
+    let pending = an_op(
+        "range.writeCells",
+        json!({"range": "A5:B6", "cells": [[{"value": 1.0}, {"value": 2.0}], [{"value": 3.0}, {"value": 4.0}]]}),
+    );
+    let remote = an_op("home.insertRows", json!({"rows": "3:3", "count": 2}));
+
+    let mut first = s();
+    apply(&mut first, &remote);
+    apply(&mut first, &kept(transform_op(&pending, &remote)));
+
+    let mut second = s();
+    apply(&mut second, &pending);
+    apply(&mut second, &kept(transform_op(&remote, &pending)));
+
+    assert_eq!(first.doc().unwrap().wb, second.doc().unwrap().wb, "the block and the rows");
+}
+
 /// The two ways round come to the same sheet: the change the other machine made first, then the
 /// pending change moved onto it, and the other way round.
 #[test]
-fn the_two_ways_round_come_to_the_same_sheet() {
-    for (cell, rows) in [("A1", "1:1"), ("A3", "2:2"), ("A5", "2:2"), ("C7", "4:4")] {
+fn the_two_ways_round_come_to_the_same_sheet() {    for (cell, rows) in [("A1", "1:1"), ("A3", "2:2"), ("A5", "2:2"), ("C7", "4:4")] {
         let pending = an_op("cell.set", json!({"cell": cell, "input": "x"}));
         let remote = an_op("home.insertRows", json!({"rows": rows, "count": 2}));
 
@@ -333,6 +400,7 @@ fn every_pair_of_changes_finds_its_way() {
     sized.execute("selection.set", json!({"range": "A2:E5"})).unwrap();
     let pendings = [
         ("cell.set", an_op("cell.set", json!({"cell": "A5", "input": "x"}))),
+        ("range.writeCells", an_op("range.writeCells", json!({"range": "A1:B2", "cells": [[{"value": 1.0}], [{"value": 2.0}]]}))),
         ("home.bold", an_op("home.bold", json!({"range": "A1:B2"}))),
         ("home.insertRows", an_op("home.insertRows", json!({"rows": "3:3", "count": 1}))),
         ("home.deleteRows", an_op("home.deleteRows", json!({"rows": "5:6"}))),

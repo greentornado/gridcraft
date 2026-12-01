@@ -7410,6 +7410,7 @@ mod op_rebase;
 mod op_transform;
 mod ops;
 mod ops_fill;
+mod ops_paste;
 mod python_cells;
 mod python_commands;
 mod python_files;
