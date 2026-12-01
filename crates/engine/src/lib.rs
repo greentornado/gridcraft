@@ -18,6 +18,7 @@ pub mod io;
 pub mod links;
 pub mod macros;
 pub mod op;
+pub mod op_transform;
 pub mod outline;
 pub mod paper;
 pub mod pivot;
@@ -45,6 +46,7 @@ pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
 pub use op::{OpRecord, OpSink, OpWarning, OpWarningSink};
+pub use op_transform::{Transformed, transform_op};
 pub use selection::Selection;
 pub use windows::{Target, TargetGuard, WindowState, WindowView};
 
