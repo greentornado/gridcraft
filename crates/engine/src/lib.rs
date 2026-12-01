@@ -1020,7 +1020,7 @@ impl Session {
                 // The change did not go out: it is not waiting for an answer that will never
                 // come, and the other machines need the whole file again.
                 self.mark_resync("send_failed");
-                self.warn_op(&id, format!("the change could not be sent to the other machines: {why} (`resync_needed`)"));
+                self.warn_op(id, format!("the change could not be sent to the other machines: {why} (`resync_needed`)"));
                 continue;
             }
             // The change is on its way: it waits for the server's answer. A session that is
