@@ -61,9 +61,10 @@ impl SheetApp {
         let zoom_from = matches!(id, "view.zoom" | "view.zoom100" | "view.zoomToSelection").then(|| crate::grid::Trace::key(self));
         let r = self.session.run(id, params);
         // A refused edit in read-only mode says so, even where the caller ignores the error: a
-        // click must not pass for an edit that did not happen.
+        // click must not pass for an edit that did not happen. The same goes for the undo a
+        // collaboration refuses.
         if let Err(e) = &r
-            && self.refused_by_read_only(id)
+            && (self.refused_by_read_only(id) || self.refused_by_collab_undo(id))
         {
             self.toast = Some((clean_error(e), now_ms()));
         }
@@ -202,6 +203,12 @@ impl SheetApp {
     /// Whether the command was refused because the session is read-only.
     fn refused_by_read_only(&self, id: &str) -> bool {
         self.session.refused_by_read_only(id)
+    }
+
+    /// Whether the command was refused because the session is collaborating: undo and redo are
+    /// off while other people edit the same file.
+    fn refused_by_collab_undo(&self, id: &str) -> bool {
+        self.session.refused_by_collab_undo(id)
     }
 
     /// UI-only commands (dialogs, view toggles that aren't saved in the file).
