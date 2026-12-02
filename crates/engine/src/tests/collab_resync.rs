@@ -205,6 +205,74 @@ fn a_change_without_a_number_is_taken_as_it_was() {
     assert!(status["lastServerSeq"].is_null(), "there is no number to remember");
 }
 
+/// The last change this machine made — the one the server answers.
+fn own_op(ops: &Ops) -> OpRecord {
+    ops.lock().unwrap_or_else(|e| e.into_inner()).last().expect("the machine made a change").clone()
+}
+
+#[test]
+fn an_answer_that_carries_the_servers_number_moves_the_mark() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    // The number the server gave the last change it sent, right after this session joined.
+    s.execute("collab.setBase", json!({"serverSeq": 0})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    let op = own_op(&ops);
+    // The server confirms the change of this machine, with the number it gave it.
+    s.execute("collab.ack", json!({"seq": op.seq, "serverSeq": 1})).unwrap();
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(1), "the mark moves on with the answer");
+    // The change that comes next is the one after it: no gap.
+    let out = s.execute("collab.receive", json!({"op": insert_row(), "serverSeq": 2})).unwrap();
+    assert_eq!(out["applied"], json!(true), "the change lands");
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["needsResync"], json!(false), "the session is not behind");
+}
+
+#[test]
+fn an_answer_that_skips_a_number_needs_the_whole_file_again() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 0})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    let op = own_op(&ops);
+    // The number skips one: this session missed a change of the server.
+    let err = s.execute("collab.ack", json!({"seq": op.seq, "serverSeq": 3})).unwrap_err();
+    assert!(err.to_string().contains("resync_needed"), "the error says what is needed: {err}");
+    assert!(s.needs_resync(), "the session cannot follow the other machines any more");
+    assert_eq!(s.resync_reason(), Some("gap"), "the reason says why");
+    assert_eq!(pending(&mut s), 1, "the change of this machine still waits: the file has it");
+}
+
+#[test]
+fn an_answer_with_a_number_the_server_sent_again_is_not_an_error() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    let op = own_op(&ops);
+    // A number this session already has is one the server sent again: not an error.
+    s.execute("collab.ack", json!({"seq": op.seq, "serverSeq": 4})).unwrap();
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(5), "the mark does not go back");
+    assert_eq!(status["needsResync"], json!(false), "the session is not behind");
+    assert_eq!(pending(&mut s), 0, "the change of this machine is confirmed");
+}
+
+#[test]
+fn an_answer_without_a_number_leaves_the_mark_where_it_was() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 5})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    let op = own_op(&ops);
+    // A host that does not number the changes it sends still works.
+    s.execute("collab.ack", json!({"seq": op.seq})).unwrap();
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(5), "the mark stays where it was");
+    assert_eq!(pending(&mut s), 0, "the change of this machine is confirmed");
+}
+
 #[test]
 fn a_change_that_could_not_be_sent_needs_the_whole_file_again() {
     let mut s = s();

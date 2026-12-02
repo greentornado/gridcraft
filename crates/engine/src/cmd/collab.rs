@@ -12,7 +12,9 @@
 //! [`collab.receive`] applies the same change the way a session that is waiting for an answer
 //! does: the changes this session has not had confirmed yet are moved onto the workbook the
 //! change left behind (see [`crate::op_rebase`]). [`collab.ack`] is the server's answer that one
-//! of those changes is confirmed.
+//! of those changes is confirmed. The answer can carry the number the server gave the change:
+//! the mark of the server moves on with it, so the change that comes next is not read as one
+//! this session missed.
 //!
 //! The change is not a step of the receiver's own history, and the steps it kept go with it:
 //! they are snapshots of a workbook that no longer exists, and restoring one would take the
@@ -67,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Confirm Own Change",
             [],
             None,
-            "{seq: u64} → {confirmed: true, seq}",
+            "{seq: u64, serverSeq?: u64} → {confirmed: true, seq, serverSeq?: u64}",
             always,
             ack
         ),
@@ -208,10 +210,30 @@ fn server_seq(p: &Json) -> Option<u64> {
 ///
 /// The change leaves the waiting list, and the confirmed workbook moves on. The change has to be
 /// the next one waiting: the server confirms the changes in the order it gave them.
+///
+/// The answer can carry the number the server gave the change (`serverSeq`): the change is on
+/// the server now, so the mark of the server moves on with it. A number that skips one is a
+/// change this session missed — the whole file is needed again. A number this session already
+/// has is one the server sent again: it is left alone, and the answer still confirms the
+/// change. Without a number the answer says nothing about the server's order, and the mark
+/// stays as it was.
 fn ack(s: &mut Session, p: &Json) -> Result<Json> {
     let seq = p.get("seq").and_then(Json::as_u64).ok_or_else(|| bad("collab.ack", "missing `seq`"))?;
+    let server = server_seq(p);
+    // The number the server gave: the change is on the server now. A number that skips one is a
+    // change this session missed, and the whole file is needed again — the change stays waiting.
+    if let Some(server_seq) = server {
+        s.collab_accepts("collab.ack", Some(server_seq))?;
+    }
     s.collab_ack(seq)?;
-    Ok(json!({ "confirmed": true, "seq": seq }))
+    // The mark of the server moves on with the answer, but never back: a number this session
+    // already has is one the server sent again.
+    if let Some(server_seq) = server
+        && s.last_server_seq().is_none_or(|last| server_seq > last)
+    {
+        s.collab_note_server_seq(Some(server_seq));
+    }
+    Ok(json!({ "confirmed": true, "seq": seq, "serverSeq": server }))
 }
 
 /// The host has sent the whole file again: the session can follow the other machines again.
