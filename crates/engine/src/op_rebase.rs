@@ -60,7 +60,7 @@ pub struct CollabStatus {
     /// Whether the session needs the whole file again before it can follow the other machines.
     pub needs_resync: bool,
     /// Why the session needs the whole file again: `unsupported_change`, `too_many_pending`,
-    /// `send_failed` or `gap`.
+    /// `send_failed`, `confirm_failed` or `gap`.
     pub reason: Option<String>,
     /// How many changes are waiting for an answer.
     pub pending: usize,
@@ -277,9 +277,12 @@ impl Session {
         let Some(op) = self.rebases.get(&doc).and_then(|rebase| rebase.pending.first()).cloned() else {
             return Err(EngineError::Other("No change is waiting for an answer.".into()));
         };
-        // The confirmed workbook moves on: the change is part of the workbook the other machines
-        // have. A change that cannot be put on it leaves the two apart, and the host is told.
+        // The confirmed workbook moves on: the change is part of the workbook the other
+        // machines have. A change that cannot be put on it leaves the two apart — the whole
+        // file is needed again, and the host is told. Dropping it quietly would leave this
+        // session believing the change is confirmed when the other machines do not have it.
         if let Err(e) = self.advance_confirmed(doc, &op) {
+            self.mark_resync("confirm_failed");
             self.warn_op(&op.id, format!("the confirmed change could not be applied: {e} (`resync_needed`)"));
         }
         // The change is not waiting any more.

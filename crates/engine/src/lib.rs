@@ -821,7 +821,7 @@ impl Session {
     }
 
     /// Why the session needs the whole file again: `unsupported_change`, `too_many_pending`,
-    /// `send_failed` or `gap`.
+    /// `send_failed`, `confirm_failed` or `gap`.
     pub fn resync_reason(&self) -> Option<&str> {
         self.resync_reason.as_deref()
     }
@@ -1033,9 +1033,14 @@ impl Session {
     }
 
     /// Whether the command would be refused because the session is read-only: every command that
-    /// would change the workbook is refused, the ones that only look are not.
+    /// would change the workbook is refused, the ones that only look are not. A change another
+    /// machine sent, and the replay of a confirmed change onto the workbook the other machines
+    /// have, is not a command of the person looking at the sheet: the mode stops the person,
+    /// not the collaboration.
     pub fn refused_by_read_only(&self, id: &str) -> bool {
-        self.read_only && find_command(id).is_some_and(|spec| !cmd::allowed_in_read_only(id, spec))
+        !self.applying_remote
+            && self.read_only
+            && find_command(id).is_some_and(|spec| !cmd::allowed_in_read_only(id, spec))
     }
 
     /// Whether the command would be refused because the session is collaborating: while other

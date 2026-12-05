@@ -274,6 +274,46 @@ fn an_answer_without_a_number_leaves_the_mark_where_it_was() {
 }
 
 #[test]
+fn an_answer_still_confirms_a_change_while_the_session_is_read_only() {
+    let mut s = s();
+    let (_ops, _warnings) = recorder(&mut s);
+    s.execute("cell.set", json!({"cell": "A1", "input": "mine"})).unwrap();
+    // The mode turns on between the change and its answer: the mode stops the person looking
+    // at the sheet, not the collaboration — the replay onto the confirmed workbook still runs.
+    s.execute("collab.setReadOnly", json!({"on": true})).unwrap();
+    s.execute("collab.ack", json!({"seq": 1})).unwrap();
+    assert!(!s.needs_resync(), "the replay is not refused: the session is not behind");
+    // The next change from another machine starts from the confirmed workbook: mine is in it.
+    let out = s
+        .execute("collab.receive", json!({"op": {"id": "cell.set", "params": {"cell": "B1", "input": "theirs"}}, "serverSeq": 5}))
+        .unwrap();
+    assert_eq!(out["applied"], json!(true), "a change of another machine still lands while read-only");
+    assert_eq!(value(&mut s, "A1"), "mine", "my change is part of the confirmed workbook");
+    assert_eq!(value(&mut s, "B1"), "theirs");
+}
+
+#[test]
+fn an_answer_for_a_change_that_cannot_go_into_the_confirmed_workbook_needs_the_whole_file() {
+    let mut s = s();
+    let (ops, warnings) = recorder(&mut s);
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    let op = own_op(&ops);
+    // The workbook closes before the answer arrives: the confirmed workbook is gone, and the
+    // change cannot be put on it. (The sink goes with the closing: the closed workbook sends
+    // nothing.)
+    s.set_op_sink(None);
+    s.execute("file.close", json!({"force": true})).unwrap();
+    s.execute("collab.ack", json!({"seq": op.seq})).unwrap();
+    assert!(s.needs_resync(), "the change leaving the waiting list quietly would leave the two apart");
+    assert_eq!(s.resync_reason(), Some("confirm_failed"), "the reason says why");
+    let warnings = warnings.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        warnings.iter().any(|w| w.reason.contains("could not be applied")),
+        "the host is told: {warnings:?}"
+    );
+}
+
+#[test]
 fn a_change_that_could_not_be_sent_needs_the_whole_file_again() {
     let mut s = s();
     let (_ops, warnings) = recorder(&mut s);
