@@ -258,8 +258,11 @@ impl Session {
     /// another change is refused.
     ///
     /// The answer is about the workbook the change was made in: a session with more than one
-    /// workbook open confirms a change on the one it belongs to.
-    pub fn collab_ack(&mut self, seq: u64) -> Result<()> {
+    /// workbook open confirms a change on the one it belongs to. The answer can carry the
+    /// number the server gave the change: the check of the server's order and the mark of the
+    /// server belong to THAT workbook — the one the change was made in, not the one on the
+    /// screen. Returns the workbook the confirmed change was made in.
+    pub fn collab_ack(&mut self, seq: u64, server_seq: Option<u64>) -> Result<u64> {
         // The change the answer is about, and the workbook it was made in.
         let found = self
             .rebases
@@ -277,6 +280,11 @@ impl Session {
         let Some(op) = self.rebases.get(&doc).and_then(|rebase| rebase.pending.first()).cloned() else {
             return Err(EngineError::Other("No change is waiting for an answer.".into()));
         };
+        // The number the server gave the change, checked on the workbook the change was made
+        // in. A number that skips one is a change this session missed: the whole file is
+        // needed again, and the change stays waiting. A number this session already has is
+        // one the server sent again: it is left alone, and the answer still confirms it.
+        self.accepts_server_seq(doc, "collab.ack", server_seq)?;
         // The confirmed workbook moves on: the change is part of the workbook the other
         // machines have. A change that cannot be put on it leaves the two apart — the whole
         // file is needed again, and the host is told. Dropping it quietly would leave this
@@ -289,7 +297,15 @@ impl Session {
         if let Some(rebase) = self.rebases.get_mut(&doc) {
             rebase.pending.remove(0);
         }
-        Ok(())
+        // The mark of the server moves on with the answer, but never back: a number this
+        // session already has is one the server sent again.
+        if let Some(mark) = server_seq
+            && let Some(rebase) = self.rebases.get_mut(&doc)
+            && rebase.last_server_seq.is_none_or(|last| mark > last)
+        {
+            rebase.last_server_seq = Some(mark);
+        }
+        Ok(doc)
     }
 
     /// Whether a change the server numbered may land.
@@ -302,8 +318,16 @@ impl Session {
     /// left alone, and the workbook is not touched. `Err` means the server skipped a change:
     /// the whole file is needed again.
     pub fn collab_accepts(&mut self, id: &str, server_seq: Option<u64>) -> Result<bool> {
+        let Some(doc) = self.active().map(|d| d.uid) else { return Ok(true) };
+        self.accepts_server_seq(doc, id, server_seq)
+    }
+
+    /// The same order as [`Session::collab_accepts`], but about the workbook `doc` — the
+    /// change the answer confirms belongs to the workbook it was made in, which is not
+    /// always the one on the screen.
+    fn accepts_server_seq(&mut self, doc: u64, id: &str, server_seq: Option<u64>) -> Result<bool> {
         let Some(seq) = server_seq else { return Ok(true) };
-        let Some(last) = self.last_server_seq() else { return Ok(true) };
+        let Some(last) = self.rebases.get(&doc).and_then(|rebase| rebase.last_server_seq) else { return Ok(true) };
         // The server sent this change again: it is already here.
         if seq <= last {
             return Ok(false);

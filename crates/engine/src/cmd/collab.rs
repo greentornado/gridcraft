@@ -211,28 +211,16 @@ fn server_seq(p: &Json) -> Option<u64> {
 /// The change leaves the waiting list, and the confirmed workbook moves on. The change has to be
 /// the next one waiting: the server confirms the changes in the order it gave them.
 ///
-/// The answer can carry the number the server gave the change (`serverSeq`): the change is on
-/// the server now, so the mark of the server moves on with it. A number that skips one is a
-/// change this session missed — the whole file is needed again. A number this session already
-/// has is one the server sent again: it is left alone, and the answer still confirms the
-/// change. Without a number the answer says nothing about the server's order, and the mark
-/// stays as it was.
+/// The answer can carry the number the server gave the change (`serverSeq`): the check of the
+/// server's order and the mark of the server belong to the workbook the change was made in —
+/// not the one on the screen (`op_rebase::Session::collab_ack`). A number that skips one is a
+/// change this session missed — the whole file is needed again, and the change stays waiting.
+/// Without a number the answer says nothing about the server's order, and the mark stays as
+/// it was.
 fn ack(s: &mut Session, p: &Json) -> Result<Json> {
     let seq = p.get("seq").and_then(Json::as_u64).ok_or_else(|| bad("collab.ack", "missing `seq`"))?;
     let server = server_seq(p);
-    // The number the server gave: the change is on the server now. A number that skips one is a
-    // change this session missed, and the whole file is needed again — the change stays waiting.
-    if let Some(server_seq) = server {
-        s.collab_accepts("collab.ack", Some(server_seq))?;
-    }
-    s.collab_ack(seq)?;
-    // The mark of the server moves on with the answer, but never back: a number this session
-    // already has is one the server sent again.
-    if let Some(server_seq) = server
-        && s.last_server_seq().is_none_or(|last| server_seq > last)
-    {
-        s.collab_note_server_seq(Some(server_seq));
-    }
+    s.collab_ack(seq, server)?;
     Ok(json!({ "confirmed": true, "seq": seq, "serverSeq": server }))
 }
 

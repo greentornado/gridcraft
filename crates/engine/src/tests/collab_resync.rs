@@ -313,6 +313,56 @@ fn an_answer_for_a_change_that_cannot_go_into_the_confirmed_workbook_needs_the_w
     );
 }
 
+/// The first change this machine made — an answer may name it while another workbook is on
+/// the screen.
+fn first_own_op(ops: &Ops) -> OpRecord {
+    ops.lock().unwrap_or_else(|e| e.into_inner()).first().expect("the machine made a change").clone()
+}
+
+#[test]
+fn an_answer_notes_the_server_number_on_the_workbook_the_change_was_made_in() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 0})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "first"})).unwrap();
+    let first = first_own_op(&ops);
+    // Another workbook becomes the one on the screen, with its own number.
+    s.new_workbook();
+    s.execute("collab.setBase", json!({"serverSeq": 10})).unwrap();
+    // The answer for the first workbook's change arrives while the second one is on the
+    // screen: the check and the mark belong to the workbook the change was made in.
+    s.execute("collab.ack", json!({"seq": first.seq, "serverSeq": 1})).unwrap();
+    assert!(!s.needs_resync(), "1 is the next number of the first workbook: no gap");
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(10), "the workbook on the screen keeps its own mark");
+    s.set_active(0);
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(1), "the mark moved on for the workbook the change was made in");
+}
+
+#[test]
+fn an_answer_whose_number_skips_one_for_its_own_workbook_needs_the_whole_file() {
+    let mut s = s();
+    let (ops, _warnings) = recorder(&mut s);
+    s.execute("collab.setBase", json!({"serverSeq": 0})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "first"})).unwrap();
+    let first = first_own_op(&ops);
+    s.new_workbook();
+    s.execute("collab.setBase", json!({"serverSeq": 10})).unwrap();
+    // 5 skips the first workbook's mark (0): a gap for THAT workbook — even though the
+    // workbook on the screen has number 10.
+    let err = s.execute("collab.ack", json!({"seq": first.seq, "serverSeq": 5})).unwrap_err();
+    assert!(err.to_string().contains("resync_needed"), "the error says what is needed: {err}");
+    assert_eq!(s.resync_reason(), Some("gap"), "the reason says why");
+    // The change stays waiting in the workbook it was made in.
+    s.set_active(0);
+    assert_eq!(pending(&mut s), 1, "the change of this machine still waits: the file has it");
+    // And the workbook on the screen keeps its own mark.
+    s.set_active(1);
+    let status = s.execute("collab.status", json!({})).unwrap();
+    assert_eq!(status["lastServerSeq"], json!(10), "the second workbook's mark is untouched");
+}
+
 #[test]
 fn a_change_that_could_not_be_sent_needs_the_whole_file_again() {
     let mut s = s();
