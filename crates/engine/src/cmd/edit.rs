@@ -19,7 +19,7 @@ mod go_to;
 mod paste_special;
 mod selection;
 
-use cell::{cell_set, range_fill, range_set_values};
+use cell::{cell_set, range_fill, range_set_values, range_write_cells};
 pub(crate) use cell::{check_arg_counts, input_to_cell, is_formula_input, json_to_input, parse_typed_formula};
 #[cfg(test)]
 pub(crate) use clipboard::parse_tsv;
@@ -49,6 +49,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{range?: \"A1\", values: [[...]] (rows of numbers/strings/bools/null; strings starting with = are formulas), parse?: bool (default true: a string goes through typed input, so \"05.04.2026\" becomes a date and \"2.500\" a number, by en-US rules; false stores every other string as the text it is, so a dd.mm.yyyy date or a thousands separator survives, a leading ' is kept and an empty string clears the cell)} → {cells, convertedCount, converted: [{cell, input, stored}] (up to 20 of the strings typed input read as a number, date, time, boolean or error, so a script can notice)}",
             has_doc,
             range_set_values
+        ),
+        cmd!(
+            "range.writeCells",
+            "Write Cells",
+            [],
+            None,
+            "{range?: \"A1\", cells: [[{input?: \"text, number or =formula\", value?: number|bool|string, error?: \"#DIV/0!\", style?: {numFmt?: \"0.00\", bold?: bool, italic?: bool, fontColor?: \"#RRGGBB\", fillColor?: \"#RRGGBB\"}, unchanged?: bool}]]}: writes a block of cells in one step, from the range's top-left. A cell states what it holds (input: read as typed input; value: kept as it is; error: the error it names) and the format it wears (style: the workbook's own default with these attributes). A cell with no content is empty, `unchanged: true` leaves the cell as it is, and null clears it. The formulas are written as they come: adjusted already for the cells they land in.",
+            has_doc,
+            range_write_cells
         ),
         cmd!(
             "range.fill",

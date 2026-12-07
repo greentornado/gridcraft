@@ -420,6 +420,11 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     gridcraft_engine::Mode::Point => "Point",
                 };
                 text(ui, egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
+                // The sheet is a viewer: it says so, so a refused edit is not a mystery.
+                if app.session.is_read_only() {
+                    ui.add_space(12.0);
+                    text(ui, egui::RichText::new(app.ui.language.tr("View only")).font(theme::ui_font(12.5)).color(t.danger));
+                }
                 // F8 / Shift+F8 selection mode.
                 if let Some(label) = app.grid.selection_mode.status_text() {
                     ui.add_space(12.0);

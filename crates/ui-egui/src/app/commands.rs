@@ -60,6 +60,14 @@ impl SheetApp {
         let before = self.session.active_window();
         let zoom_from = matches!(id, "view.zoom" | "view.zoom100" | "view.zoomToSelection").then(|| crate::grid::Trace::key(self));
         let r = self.session.run(id, params);
+        // A refused edit in read-only mode says so, even where the caller ignores the error: a
+        // click must not pass for an edit that did not happen. The same goes for the undo a
+        // collaboration refuses.
+        if let Err(e) = &r
+            && (self.refused_by_read_only(id) || self.refused_by_collab_undo(id))
+        {
+            self.toast = Some((clean_error(e), now_ms()));
+        }
         if let Some(from) = zoom_from {
             crate::grid::Trace::keep_through_zoom(self, from);
         }
@@ -185,9 +193,22 @@ impl SheetApp {
         self.follow_active_window();
         if e.contains("is not available right now") {
             self.toast = Some((e, now_ms()));
+        } else if self.toast.as_ref().is_some_and(|(m, _)| *m == clean_error(&e)) {
+            // The toast already says it (a read-only refusal).
         } else {
             self.message = Some(("GridCraft".into(), clean_error(&e)));
         }
+    }
+
+    /// Whether the command was refused because the session is read-only.
+    fn refused_by_read_only(&self, id: &str) -> bool {
+        self.session.refused_by_read_only(id)
+    }
+
+    /// Whether the command was refused because the session is collaborating: undo and redo are
+    /// off while other people edit the same file.
+    fn refused_by_collab_undo(&self, id: &str) -> bool {
+        self.session.refused_by_collab_undo(id)
     }
 
     /// UI-only commands (dialogs, view toggles that aren't saved in the file).
@@ -514,5 +535,28 @@ impl SheetApp {
             Some(b) => b.page = page,
             None => self.backstage = Some(backstage::Backstage::new(page)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A refused edit in read-only mode says so, rather than passing for an edit that did not
+    /// happen.
+    #[test]
+    fn a_refused_edit_in_read_only_mode_is_shown() {
+        let mut session = gridcraft_engine::Session::default();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        app.session.set_read_only(true);
+        let err = app.run("cell.set", json!({"cell": "A1", "input": "1"})).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        let toast = app.toast.as_ref().map(|(m, _)| m.as_str()).expect("the refusal is shown");
+        assert_eq!(toast, "This workbook is read-only.");
+        // The cell is as it was.
+        let cell = gridcraft_engine::core::CellRef::new(0, 0);
+        assert!(app.session.doc().unwrap().wb.active().unwrap().cell(cell).is_none());
     }
 }

@@ -7400,14 +7400,22 @@ fn a_script_cannot_switch_windows() {
 }
 
 mod chart_data;
+mod collab_resync;
+mod collab_undo;
 mod controls;
 mod equation;
 mod json_golden;
 mod macros;
 mod objects;
+mod op_rebase;
+mod op_transform;
+mod ops;
+mod ops_fill;
+mod ops_paste;
 mod python_cells;
 mod python_commands;
 mod python_files;
+mod read_only;
 
 #[test]
 fn text_to_columns_keeps_a_mid_field_quote() {

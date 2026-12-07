@@ -52,12 +52,33 @@ pub fn start() {
                     gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let inbox: Inbox = Inbox::default();
                     let mut session = Session::new();
+                    // `?host=parent`: the page that frames GridCraft hears about the changes
+                    // this session makes, so it can pass them to the other machines it
+                    // serves. Without it the session keeps its changes to itself.
+                    if let Some(bridge) = &app_bridge
+                        && let Some(target) = bridge.op_target()
+                    {
+                        crate::collab::connect(&mut session, target);
+                    }
                     // In host mode the host sends the workbook to edit; no sample meanwhile.
                     let q = if app_bridge.is_some() { String::new() } else { query() };
                     if let Some(name) = q.split(['?', '&']).find_map(|kv| kv.strip_prefix("sample=")) {
                         let _ = session.execute("file.new", serde_json::json!({"sample": name}));
                     } else if q.contains("sample") {
                         let _ = session.execute("file.new", serde_json::json!({"sample": "sales"}));
+                    }
+                    // `?readonly=1`: the sheet is a viewer. Every command that would change the
+                    // workbook is refused; the sample is loaded before the mode is on, so there is
+                    // something to show.
+                    //
+                    // The mode is a convenience of the interface, not a boundary of rights: it
+                    // stops the commands that would change the workbook, so that the viewer
+                    // changes nothing by accident. It is not a lock, and the host may turn it
+                    // off again. A host that shares a workbook with people who may not change it
+                    // refuses their changes itself: the ops they send and the files they put up
+                    // are the server's to refuse.
+                    if matches!(query_param("readonly").as_deref(), Some("1" | "true")) {
+                        session.set_read_only(true);
                     }
                     let mut services = services(inbox.clone(), cc.egui_ctx.clone());
                     if let Some(bridge) = &app_bridge {

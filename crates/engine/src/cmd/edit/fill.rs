@@ -89,11 +89,19 @@ pub(super) fn fill_series(s: &mut Session, p: &Json) -> Result<Json> {
 pub(super) fn flash_fill(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let r = target_range(s, p)?;
-    let n = edit(s, |cx| crate::fill::flash_fill(cx, sheet, r.start))?;
-    if n == 0 {
+    let written = edit(s, |cx| crate::fill::flash_fill(cx, sheet, r.start))?;
+    if written.is_empty() {
         return Err(EngineError::Other(
             "We looked at all the data next to your selection and didn't see a pattern for filling in values for you.".into(),
         ));
     }
-    Ok(json!({"filled": n}))
+    // The cells the fill wrote, as one area: the other machine has no pattern to guess, so it
+    // is told which cells the fill put values in.
+    let first = written.first().copied().unwrap_or_default();
+    let last = written.last().copied().unwrap_or_default();
+    let area = RangeRef::new(
+        CellRef::new(first.row.min(last.row), first.col.min(last.col)),
+        CellRef::new(first.row.max(last.row), first.col.max(last.col)),
+    );
+    Ok(json!({"filled": written.len(), "range": area.a1()}))
 }

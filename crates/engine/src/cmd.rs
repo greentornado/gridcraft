@@ -2,6 +2,7 @@
 //! `data.sortAscending`) plus primitive editing commands (`cell.set`, `selection.set`).
 
 pub mod analysis;
+pub mod collab;
 pub mod controls;
 pub mod data;
 pub mod draw;
@@ -164,6 +165,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(file::specs());
+        v.extend(collab::specs());
         v.extend(edit::specs());
         v.extend(format::specs());
         v.extend(sheet::specs());
@@ -200,6 +202,51 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     // Commands registered by UI integration tests (pending keytips go live
     // the moment their command lands, with no table edit).
     test_commands().iter().find(|c| c.id == id).copied()
+}
+
+/// Whether the command may run while the session is read-only.
+///
+/// Everything that would change the workbook is refused. What is left are the commands that only
+/// look (a query), the ones that move the reader's own view or selection, the command that sets
+/// the mode itself (`collab.setReadOnly`), and opening a workbook to look at (the workbook that
+/// opens is read-only too, so a host can send the sheet it shows).
+///
+/// The mode is a convenience of the interface, not a boundary of rights: it stops the commands
+/// that would change the workbook, so that a viewer changes nothing by accident. A host that
+/// shares a workbook with people who may not change it refuses their changes itself: the ops
+/// they send and the files they put up are the server's to refuse.
+pub fn allowed_in_read_only(id: &str, spec: &CommandSpec) -> bool {
+    // The mode's own command: it is how the mode is turned on and off.
+    if id == "collab.setReadOnly" {
+        return true;
+    }
+    // A change another machine made is not the reader's change: it lands whether the reader may
+    // edit the workbook or not, and the answer that confirms it is about the collaboration.
+    // The whole file the host sends again is about the collaboration too, as is the number the
+    // server gave the last change it sent.
+    if matches!(id, "collab.receive" | "collab.ack" | "collab.resynced" | "collab.setBase") {
+        return true;
+    }
+    // A query only reads.
+    if !spec.journal && !spec.undoable {
+        return true;
+    }
+    // The selection, the view and the window are the reader's own.
+    if id.starts_with("selection.") || id.starts_with("view.") || id.starts_with("window.") {
+        return true;
+    }
+    matches!(
+        id,
+        "sheet.activate"
+            | "sheet.next"
+            | "sheet.previous"
+            | "edit.copy"
+            | "edit.find"
+            | "edit.goTo"
+            | "edit.goToSpecial"
+            | "edit.selectAll"
+            | "file.open"
+    )
 }
 
 static TEST_COMMANDS: std::sync::Mutex<Vec<&CommandSpec>> = std::sync::Mutex::new(Vec::new());
